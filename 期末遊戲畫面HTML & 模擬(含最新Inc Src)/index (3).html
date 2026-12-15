@@ -1,0 +1,967 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>星際迫降 顯示端</title>
+<style>
+:root{--bg:#04060b;--ink:#e8f0ff;--dim:#8da2c4;--accent:#5ee1ff;--good:#6dffb0;--warn:#ffc857;--bad:#ff5a6a}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);overflow:hidden;
+  font-family:"Noto Sans TC","Microsoft JhengHei","PingFang TC","Heiti TC","Noto Sans CJK TC",system-ui,sans-serif}
+#stage{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%)}
+canvas{display:block}
+#hot{position:absolute;left:0;right:0;top:0;height:92px}
+#bar{position:absolute;top:34px;left:50%;transform:translateX(-50%);display:flex;gap:8px;align-items:center;
+  padding:6px 10px;background:rgba(10,16,30,.86);border:1px solid #2a3b5e;border-radius:10px;
+  backdrop-filter:blur(4px);transition:opacity .35s;white-space:nowrap;font-size:13px;z-index:5}
+#bar.collapsed{opacity:0}
+#hot:hover #bar.collapsed{opacity:1}
+#bar button,#bar label.btn,#bar select{font:inherit;color:var(--ink);background:#13203a;border:1px solid #34507f;
+  border-radius:7px;padding:5px 11px;cursor:pointer}
+#bar button:hover,#bar label.btn:hover{background:#1c3258;border-color:var(--accent)}
+#bar input[type=file]{display:none}
+#bar .chk{display:flex;align-items:center;gap:4px;color:var(--dim)}
+#msg{color:var(--warn);max-width:360px;overflow:hidden;text-overflow:ellipsis}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv"></canvas>
+  <div id="hot">
+    <div id="bar">
+      <button id="btnSerial">連接序列埠</button>
+      <label class="btn" for="fileIn">載入回放檔</label><input id="fileIn" type="file" accept=".bin,application/octet-stream">
+      <label class="chk"><input id="chkLoop" type="checkbox">循環</label>
+      <select id="selSpeed" title="回放速度"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option><option value="8">8×</option></select>
+      <span id="msg"></span>
+    </div>
+  </div>
+</div>
+<script>
+'use strict';
+/* ====================================================================
+   星際迫降 顯示端 — 只負責「接收封包 + 畫面」。
+   協定：見 firmware/Core/Inc/lander_proto.h
+   ==================================================================== */
+const W = 1280, H = 720;
+const S = 2.56;                       // 主畫面比例：像素 / 公尺（左右約 ±250 m）
+const F_UI = '"Noto Sans TC","Microsoft JhengHei","PingFang TC","Heiti TC","Noto Sans CJK TC",system-ui,sans-serif';
+const F_NUM = '"JetBrains Mono","Consolas","DejaVu Sans Mono","Noto Sans Mono",monospace';
+const COL = { ink:'#e8f0ff', dim:'#8da2c4', accent:'#5ee1ff', good:'#6dffb0', warn:'#ffc857', bad:'#ff5a6a', panel:'rgba(8,13,26,.74)', edge:'rgba(120,160,220,.28)' };
+const CRASH_TXT = ['', '撞擊地表', '速度過快', '傾角過大', '未放下起落架', '未降在降落台上', '機體損毀', '飛出邊界', '引擎起火爆炸'];
+/* 提示開關：預設全部關閉（高難度）。網址加 ?hints=all 全開，或 ?hints=landingChecklist,corridor 只開指定項目
+   landingChecklist 降落檢查面板 | tiltLimitArc 姿態儀綠色容許弧 | limitColors 超標變色 | padBeam 降落台光柱
+   corridor 航線走廊 / 偏差 / 偏航警告 | lowFuel 燃料不足警示
+   route 航線本身（虛線、航點、小地圖航線、航向儀航點方位、下一航點）*/
+const HINTS = { landingChecklist: false, tiltLimitArc: false, limitColors: false, padBeam: false, corridor: false, lowFuel: true, route: false, fireEta: false };
+{ const hq = new URLSearchParams(location.search).get('hints');
+  if (hq !== null) { const on = hq === 'all' ? Object.keys(HINTS) : hq.split(','); for (const k of Object.keys(HINTS)) HINTS[k] = on.includes(k); } }
+const CRASH_HINT = ['', '著陸器撞上地形', '觸地時下降率或水平速度超過限制', '觸地時姿態傾斜過大', '觸地前沒有放下起落架', '平安觸地，但不在降落台範圍內', '機體耐久歸零（被障礙或敵人擊中）', '離開了可飛行範圍', '火勢失控，未能及時滅火或迫降'];
+
+const cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+const stage = document.getElementById('stage'), bar = document.getElementById('bar'), msgEl = document.getElementById('msg');
+let kPix = 1;
+function resize() {
+  const s = Math.min(innerWidth / W, innerHeight / H), dpr = Math.min(window.devicePixelRatio || 1, 2);
+  stage.style.width = W * s + 'px'; stage.style.height = H * s + 'px';
+  cv.style.width = W * s + 'px'; cv.style.height = H * s + 'px';
+  cv.width = Math.round(W * s * dpr); cv.height = Math.round(H * s * dpr);
+  kPix = cv.width / W;
+}
+addEventListener('resize', resize); resize();
+
+/* ---------------- 小工具 ---------------- */
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const lerp = (a, b, t) => a + (b - a) * t;
+const smooth = t => { t = clamp(t, 0, 1); return t * t * (3 - 2 * t); };
+const rad = d => d * Math.PI / 180;
+function mulberry(a) { return function () { a |= 0; a = a + 0x6D2B79F5 | 0; let t = Math.imul(a ^ a >>> 15, 1 | a); t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t; return ((t ^ t >>> 14) >>> 0) / 4294967296; }; }
+function hash(n) { n = Math.imul(n ^ 61, 0x45d9f3b); n = Math.imul(n ^ (n >>> 16), 0x45d9f3b); return ((n ^ (n >>> 16)) >>> 0) / 4294967296; }
+function rr(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
+function panel(x, y, w, h, o) {
+  o = o || {};
+  rr(ctx, x, y, w, h, o.r || 10); ctx.fillStyle = o.fill || COL.panel; ctx.fill();
+  ctx.lineWidth = 1; ctx.strokeStyle = o.edge || COL.edge; ctx.stroke();
+}
+function txt(s, x, y, o) {
+  o = o || {};
+  ctx.font = (o.weight || 500) + ' ' + (o.size || 14) + 'px ' + (o.font || F_UI);
+  ctx.fillStyle = o.color || COL.ink; ctx.textAlign = o.align || 'left'; ctx.textBaseline = o.base || 'alphabetic';
+  if (o.alpha != null) { ctx.save(); ctx.globalAlpha = o.alpha; ctx.fillText(s, x, y); ctx.restore(); } else ctx.fillText(s, x, y);
+}
+function pad2(n) { return n < 10 ? '0' + n : '' + n; }
+function fmtTime(s) { const m = Math.floor(s / 60); return m + ':' + pad2(Math.floor(s % 60)) + '.' + Math.floor((s * 10) % 10); }
+
+/* ---------------- 封包解析（串流、可重新同步、CRC-8 poly 0x07） ---------------- */
+const CRC_T = new Uint8Array(256);
+for (let i = 0; i < 256; i++) { let c = i; for (let k = 0; k < 8; k++) c = (c & 0x80) ? ((c << 1) ^ 0x07) & 0xFF : (c << 1) & 0xFF; CRC_T[i] = c; }
+function crc8(b, off, n) { let c = 0; for (let i = 0; i < n; i++) c = CRC_T[c ^ b[off + i]]; return c; }
+
+class Parser {
+  constructor(cb) { this.buf = new Uint8Array(16384); this.n = 0; this.cb = cb; this.crcErr = 0; this.frames = 0; }
+  feed(chunk) {
+    if (this.n + chunk.length > this.buf.length) { const nb = new Uint8Array(Math.max(this.buf.length * 2, this.n + chunk.length)); nb.set(this.buf.subarray(0, this.n)); this.buf = nb; }
+    this.buf.set(chunk, this.n); this.n += chunk.length;
+    const b = this.buf; let p = 0;
+    for (;;) {
+      while (p + 1 < this.n && !(b[p] === 0xAA && b[p + 1] === 0x55)) p++;
+      if (p + 1 >= this.n) break;
+      if (this.n - p < 5) break;
+      const type = b[p + 2], len = b[p + 3] | (b[p + 4] << 8);
+      if (len > 2048) { p++; continue; }
+      if (this.n - p < 6 + len) break;
+      if (crc8(b, p + 2, 3 + len) !== b[p + 5 + len]) { this.crcErr++; p++; continue; }
+      const payload = b.slice(p + 5, p + 5 + len);
+      this.frames++;
+      this.cb(type, new DataView(payload.buffer, 0, len));
+      p += 6 + len;
+    }
+    if (p > 0) { b.copyWithin(0, p, this.n); this.n -= p; }
+  }
+}
+function decodeState(dv) {
+  /* 新版固定 44 位元組（含緊急狀態欄位）；舊版 38 位元組（回放檔相容）。以長度判斷 */
+  let H0 = 0, n = 0, em = null;
+  if (dv.byteLength >= 44 && dv.byteLength === 44 + dv.getUint8(43) * 10) {
+    H0 = 44; n = dv.getUint8(43);
+    const f = dv.getUint8(40), eta = dv.getUint8(41);
+    em = { type: dv.getUint8(37), level: dv.getUint8(38) / 255, agent: dv.getUint8(39), allowed: !!(f & 1), spraying: !!(f & 2), emLanding: !!(f & 4), eta: eta === 255 ? -1 : eta };
+  } else if (dv.byteLength >= 38 && dv.byteLength === 38 + dv.getUint8(37) * 10) {
+    H0 = 38; n = dv.getUint8(37);
+  } else return null;
+  const s = {
+    frame: dv.getUint16(0, true), phase: dv.getUint8(2), crash: dv.getUint8(3), flags: dv.getUint8(4), sys: dv.getUint8(5),
+    gear: dv.getUint8(6) / 255, thr: dv.getUint8(7) / 255, fuel: dv.getUint8(8) / 255 * 100, hull: dv.getUint8(9),
+    x: dv.getInt32(10, true) / 10, y: dv.getInt32(14, true) / 10,
+    vx: dv.getInt16(18, true) / 100, vy: dv.getInt16(20, true) / 100, agl: dv.getInt16(22, true) / 10,
+    theta: dv.getInt16(24, true) / 100, roll: dv.getInt16(26, true) / 100, pitch: dv.getInt16(28, true) / 100,
+    wind: dv.getInt8(30) * 0.2, rcs: dv.getInt8(31), score: dv.getUint16(32, true), time: dv.getUint16(34, true) / 10,
+    wp: dv.getUint8(36), ents: [],
+    emType: em ? em.type : 0, emLevel: em ? em.level : 0, agent: em ? em.agent : 0, emAllowed: em ? em.allowed : false, spraying: em ? em.spraying : false, emLanding: em ? em.emLanding : false, eta: em ? em.eta : -1
+  };
+  for (let i = 0; i < n; i++) { const o = H0 + i * 10; s.ents.push({ kind: dv.getUint8(o), aux: dv.getUint8(o + 1), x: dv.getInt32(o + 2, true) / 10, y: dv.getInt32(o + 6, true) / 10 }); }
+  return s;
+}
+function decodeMap(dv) {
+  if (dv.byteLength < 18) return null;
+  const n = dv.getUint8(1), nwp = dv.getUint8(12);
+  if (dv.byteLength < 18 + n * 2 + nwp * 4) return null;
+  const m = { id: dv.getUint8(0), n, step: dv.getUint16(2, true), pad0: dv.getUint16(4, true), pad1: dv.getUint16(6, true), world: dv.getUint16(8, true),
+    corridor: dv.getUint16(10, true), limVy: dv.getUint8(13) / 10, limVx: dv.getUint8(14) / 10, limTilt: dv.getUint8(15), hullMax: dv.getUint8(16) || 3, h: new Float32Array(n), wps: [] };
+  for (let i = 0; i < n; i++) m.h[i] = dv.getInt16(18 + i * 2, true) / 10;
+  for (let k = 0; k < nwp; k++) { const o = 18 + n * 2 + k * 4; m.wps.push({ x: dv.getUint16(o, true), y: dv.getInt16(o + 2, true) / 10 }); }
+  m.padC = (m.pad0 + m.pad1) / 2;
+  let lo = 1e9, hi = -1e9;
+  for (const v of m.h) { lo = Math.min(lo, v); hi = Math.max(hi, v); }
+  for (const w of m.wps) { hi = Math.max(hi, w.y); }
+  m.lo = lo; m.hi = hi;
+  m.padH = groundOf(m, m.padC);
+  return m;
+}
+function groundOf(m, x) {              // 與韌體相同：線性內插
+  if (x <= 0) return m.h[0];
+  const f = x / m.step, i = Math.floor(f);
+  if (i >= m.n - 1) return m.h[m.n - 1];
+  return m.h[i] + (m.h[i + 1] - m.h[i]) * (f - i);
+}
+function routeOf(m, x) {
+  const w = m.wps; if (!w.length) return 0;
+  if (x <= w[0].x) return w[0].y;
+  for (let k = 0; k < w.length - 1; k++) if (x < w[k + 1].x) return w[k].y + (w[k + 1].y - w[k].y) * (x - w[k].x) / (w[k + 1].x - w[k].x);
+  return w[w.length - 1].y;
+}
+
+/* ---------------- 資料來源 / 狀態 ---------------- */
+const net = { map: null, cur: null, prev: null, tCur: 0, dt: 33, src: '無', link: false, fpsN: 0, fps: 0, fpsT: 0, crc: 0, states: 0, maps: 0 };
+const parser = new Parser((type, dv) => {
+  if (type === 0x01) { const s = decodeState(dv); if (s) applyState(s); }
+  else if (type === 0x02) { const m = decodeMap(dv); if (m) { net.map = m; net.maps++; } }
+});
+function applyState(s) {
+  const now = performance.now();
+  if (net.cur) { const d = now - net.tCur; if (d > 5 && d < 300) net.dt = lerp(net.dt, d, 0.15); }
+  net.prev = net.cur; net.cur = s; net.tCur = now; net.states++; net.fpsN++;
+  if (net.replay) net.dt = 30 / net.replay.speed;
+}
+function setMsg(t) { msgEl.textContent = t || ''; }
+function collapseBar() { bar.classList.add('collapsed'); }
+
+/* 回放 */
+function startReplay(bytes, name) {
+  const frames = []; const p = new Parser((t, dv) => frames.push({ t, dv }));
+  p.feed(bytes);
+  net.replay = { frames, i: 0, next: performance.now(), speed: +document.getElementById('selSpeed').value || 1, loop: document.getElementById('chkLoop').checked, done: false, name };
+  net.crcReplay = p.crcErr; net.src = '回放 ' + name; net.link = true; net.map = null; net.cur = net.prev = null;
+  setMsg(''); collapseBar();
+}
+function tickReplay(now) {
+  const r = net.replay; if (!r || r.done) return;
+  r.speed = +document.getElementById('selSpeed').value || 1; r.loop = document.getElementById('chkLoop').checked;
+  let guard = 0;
+  while (now >= r.next && guard++ < 50) {
+    if (r.i >= r.frames.length) { if (r.loop) { r.i = 0; net.prev = null; resetFx(); } else { r.done = true; return; } }
+    const f = r.frames[r.i++];
+    if (f.t === 0x02) { const m = decodeMap(f.dv); if (m) { net.map = m; net.maps++; } }
+    else if (f.t === 0x01) { const s = decodeState(f.dv); if (s) { applyState(s); r.next += 30 / r.speed; if (r.next < now - 200) r.next = now; } }
+  }
+}
+document.getElementById('fileIn').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  stopSerial(); startReplay(new Uint8Array(await f.arrayBuffer()), f.name);
+});
+async function fetchReplay(url) {
+  try { const r = await fetch(url); if (!r.ok) throw new Error(r.status); stopSerial(); startReplay(new Uint8Array(await r.arrayBuffer()), url.split('/').pop()); }
+  catch (e) { setMsg('讀取回放失敗：' + e.message); }
+}
+
+/* Web Serial */
+let port = null, reader = null, writer = null, serialRun = false;
+const btnSerial = document.getElementById('btnSerial');
+if (!('serial' in navigator)) { btnSerial.disabled = true; btnSerial.title = '此瀏覽器不支援 Web Serial'; setMsg('此瀏覽器不支援 Web Serial，請改用 Chrome / Edge（或載入回放檔）'); }
+async function stopSerial() {
+  serialRun = false;
+  try { if (reader) await reader.cancel(); } catch (e) {}
+  try { if (writer) { writer.releaseLock(); } } catch (e) {}
+  writer = null;
+  try { if (port) await port.close(); } catch (e) {}
+  reader = null; port = null; btnSerial.textContent = '連接序列埠';
+}
+btnSerial.addEventListener('click', async () => {
+  if (serialRun) { await stopSerial(); net.link = false; net.src = '無'; return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: 460800, dataBits: 8, stopBits: 1, parity: 'none', bufferSize: 16384 });
+  } catch (e) { setMsg('無法開啟序列埠：' + e.message); port = null; return; }
+  net.replay = null; net.map = null; net.cur = net.prev = null; net.src = '序列埠 460800'; net.link = true; serialRun = true;
+  try { writer = port.writable.getWriter(); } catch (e) { writer = null; }
+  btnSerial.textContent = '中斷連線'; setMsg(''); collapseBar();
+  while (serialRun && port && port.readable) {
+    reader = port.readable.getReader();
+    try { for (;;) { const { value, done } = await reader.read(); if (done) break; if (value) parser.feed(value); } }
+    catch (e) { setMsg('序列埠錯誤：' + e.message); }
+    finally { try { reader.releaseLock(); } catch (e) {} }
+    if (!serialRun) break;
+  }
+  net.link = false; serialRun = false; btnSerial.textContent = '連接序列埠';
+});
+
+
+/* ---------------- PC → STM32 指令（滅火劑） ---------------- */
+let cmdSeq = 0, cmdNote = '', cmdNoteT = 0;
+function noteCmd(t) { cmdNote = t; cmdNoteT = performance.now(); }
+function buildCmd(code) {
+  const b = new Uint8Array(8); b[0] = 0xAA; b[1] = 0x55; b[2] = 0x10; b[3] = 2; b[4] = 0; b[5] = code; b[6] = (cmdSeq++) & 0xFF; b[7] = crc8(b, 2, 5); return b;
+}
+async function sendExtinguish() {
+  const r = net.cur; if (!r) return;
+  if (net.replay) { noteCmd('回放模式無法操作'); return; }
+  if (!writer) { noteCmd('序列埠未連線，無法送出指令'); return; }
+  if (r.phase !== 1 || !r.emType) return;
+  if (r.agent <= 0) { noteCmd('滅火劑已用完'); return; }
+  if (r.spraying) return;
+  try { await writer.write(buildCmd(1)); noteCmd('已送出滅火指令'); } catch (e) { noteCmd('送出失敗：' + e.message); }
+}
+addEventListener('keydown', e => { if ((e.key === 'f' || e.key === 'F') && !e.repeat && !e.ctrlKey && !e.metaKey && !e.altKey) { e.preventDefault(); sendExtinguish(); } });
+cv.addEventListener('pointerdown', e => {
+  const b = cv.getBoundingClientRect(), x = (e.clientX - b.left) / b.width * W, y = (e.clientY - b.top) / b.height * H;
+  if (x >= EXT.x && x <= EXT.x + EXT.w && y >= EXT.y && y <= EXT.y + EXT.h) sendExtinguish();
+});
+const EXT = { x: 858, y: 140, w: 406, h: 120 };
+
+/* ---------------- 星空 / 地球（預先繪製） ---------------- */
+const stars = []; { const r = mulberry(7); for (let i = 0; i < 260; i++) stars.push({ x: r() * W, y: r() * H, z: r() < 0.6 ? 0 : r() < 0.7 ? 1 : 2, s: 0.4 + r() * 1.2, p: r() * 6.28, c: r() }); }
+const earthCv = document.createElement('canvas'); earthCv.width = earthCv.height = 400;
+{
+  const c = earthCv.getContext('2d'), R = 180, cx = 200, cy = 200, r = mulberry(21);
+  const g = c.createRadialGradient(cx - 50, cy - 60, 20, cx, cy, R); g.addColorStop(0, '#5aa7ff'); g.addColorStop(.6, '#1f5fb8'); g.addColorStop(1, '#0a2a66');
+  c.fillStyle = g; c.beginPath(); c.arc(cx, cy, R, 0, 7); c.fill();
+  c.save(); c.beginPath(); c.arc(cx, cy, R, 0, 7); c.clip();
+  c.fillStyle = 'rgba(70,160,90,.85)';
+  for (let i = 0; i < 9; i++) { const a = r() * 6.28, d = r() * 110; c.beginPath(); const px = cx + Math.cos(a) * d, py = cy + Math.sin(a) * d; for (let k = 0; k < 9; k++) { const aa = k / 9 * 6.28, rr_ = 20 + r() * 40; c.lineTo(px + Math.cos(aa) * rr_, py + Math.sin(aa) * rr_ * .7); } c.closePath(); c.fill(); }
+  c.fillStyle = 'rgba(255,255,255,.55)';
+  for (let i = 0; i < 26; i++) { c.beginPath(); c.ellipse(cx + (r() - .5) * 340, cy + (r() - .5) * 340, 14 + r() * 40, 4 + r() * 8, r() * .6, 0, 7); c.fill(); }
+  const sh = c.createRadialGradient(cx + 70, cy + 60, 60, cx + 40, cy + 30, R * 1.25); sh.addColorStop(0, 'rgba(0,0,10,0)'); sh.addColorStop(1, 'rgba(0,0,12,.85)');
+  c.fillStyle = sh; c.fillRect(0, 0, 400, 400); c.restore();
+  const at = c.createRadialGradient(cx, cy, R * .96, cx, cy, R * 1.08); at.addColorStop(0, 'rgba(120,190,255,.5)'); at.addColorStop(1, 'rgba(120,190,255,0)');
+  c.fillStyle = at; c.beginPath(); c.arc(cx, cy, R * 1.08, 0, 7); c.fill();
+}
+function drawEarth(cx, cy, r, a) {
+  ctx.save(); ctx.globalAlpha = a == null ? 1 : a; ctx.drawImage(earthCv, cx - r * 1.11, cy - r * 1.11, r * 2.22, r * 2.22); ctx.restore();
+}
+function drawSky(camx, camy, t, dark) {
+  const g = ctx.createLinearGradient(0, 0, 0, H); g.addColorStop(0, '#02030a'); g.addColorStop(.6, '#070b1a'); g.addColorStop(1, '#101830');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  const par = [0.015, 0.04, 0.09];
+  for (const s of stars) {
+    const f = par[s.z];
+    let x = ((s.x - camx * S * f) % W + W) % W, y = ((s.y + camy * S * f * .6) % H + H) % H;
+    const tw = 0.55 + 0.45 * Math.sin(t * (1 + s.c * 2) + s.p);
+    ctx.globalAlpha = (0.35 + s.z * 0.2) * tw; ctx.fillStyle = s.c < .15 ? '#ffd7a8' : s.c > .85 ? '#a8c8ff' : '#fff';
+    ctx.fillRect(x, y, s.s * (1 + s.z * .5), s.s * (1 + s.z * .5));
+  }
+  ctx.globalAlpha = 1;
+  drawEarth(1010 - camx * S * 0.02, 150 + camy * S * 0.02, 70, 0.95);
+}
+
+/* ---------------- 粒子 ---------------- */
+let parts = [];
+function resetFx() { parts = []; }
+function emit(o) { if (parts.length < 900) { o.t = 0; parts.push(o); } }
+function updateParts(dt) {
+  for (let i = parts.length - 1; i >= 0; i--) {
+    const p = parts[i]; p.t += dt;
+    if (p.t >= p.life) { parts[i] = parts[parts.length - 1]; parts.pop(); continue; }
+    const d = Math.max(0, 1 - (p.drag || 0) * dt); p.vx *= d; p.vy *= d; p.vy += (p.g || 0) * dt; p.x += p.vx * dt; p.y += p.vy * dt;
+  }
+}
+function drawParts(sp, w2s) {
+  for (const p of parts) {
+    if (!!p.sp !== sp) continue;
+    const u = p.t / p.life, a = p.a * Math.pow(1 - u, p.fade || 1), r = lerp(p.r0, p.r1, u);
+    let x, y; if (p.sp) { x = p.x; y = p.y; } else { const q = w2s(p.x, p.y); x = q[0]; y = q[1]; }
+    if (x < -60 || x > W + 60 || y < -60 || y > H + 60) continue;
+    ctx.globalCompositeOperation = p.add ? 'lighter' : 'source-over';
+    ctx.fillStyle = 'rgba(' + p.c + ',' + a.toFixed(3) + ')';
+    ctx.beginPath(); if (p.flat) ctx.ellipse(x, y, r, r * p.flat, 0, 0, 7); else ctx.arc(x, y, r, 0, 7); ctx.fill();
+  }
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* ---------------- 著陸器圖形 ---------------- */
+// 原點 = 兩腳著地點中心；單位 px；y 向上為負。身高約 58 px。
+function drawLander(c, o) {
+  const f = o.facing || 1, g = clamp(o.gear, 0, 1), sh = o.shadow, dead = o.dead;
+  const fill = (a, b) => sh ? 'rgba(0,0,0,.5)' : dead ? b : a;
+  c.save();
+  c.translate(o.x, o.y); c.scale(o.scale || 1, o.scale || 1);
+  if (o.rot) { c.translate(0, -26); c.rotate(rad(o.rot)); c.translate(0, 26); }
+  // 火焰
+  if (!sh && o.thr > 0.02 && !o.out) {
+    const L = (8 + o.thr * 66) * (0.85 + 0.15 * Math.sin(o.t * 70 + 1) + 0.1 * Math.sin(o.t * 113));
+    const wdt = 5 + o.thr * 8;
+    c.globalCompositeOperation = 'lighter';
+    const gl = c.createRadialGradient(0, -4, 2, 0, 4, 26 + o.thr * 30); gl.addColorStop(0, 'rgba(255,170,70,.55)'); gl.addColorStop(1, 'rgba(255,120,30,0)');
+    c.fillStyle = gl; c.beginPath(); c.arc(0, 4, 26 + o.thr * 30, 0, 7); c.fill();
+    const layers = [['rgba(255,110,30,.55)', 1, 1], ['rgba(255,190,80,.75)', .72, .7], ['rgba(255,255,230,.95)', .42, .42]];
+    for (const [col, k, kl] of layers) {
+      c.fillStyle = col; c.beginPath(); c.moveTo(-wdt * k, -4); c.quadraticCurveTo(-wdt * k * .7, L * kl * .5, 0, L * kl); c.quadraticCurveTo(wdt * k * .7, L * kl * .5, wdt * k, -4); c.closePath(); c.fill();
+    }
+    c.globalCompositeOperation = 'source-over';
+  }
+  // 起落架
+  c.lineCap = 'round';
+  for (const sd of [-1, 1]) {
+    const fx = sd * (11 + 17 * g), fy = -9 + 9 * g;
+    c.strokeStyle = fill('#9aa7bd', '#2b2d33'); c.lineWidth = 3.2;
+    c.beginPath(); c.moveTo(sd * 13, -19); c.lineTo(fx, fy); c.stroke();
+    c.lineWidth = 2; c.beginPath(); c.moveTo(sd * 8, -13); c.lineTo(sd * (12 + 12 * g), -9 + 6 * g); c.stroke();
+    c.fillStyle = fill('#c3cde0', '#34363c'); rr(c, fx - 6, fy - 1.2, 12, 3.4, 1.6); c.fill();
+  }
+  // 引擎鐘形噴口
+  c.fillStyle = fill('#3a4152', '#1b1c20'); c.beginPath(); c.moveTo(-5, -14); c.lineTo(5, -14); c.lineTo(9, -3); c.lineTo(-9, -3); c.closePath(); c.fill();
+  // 下段（箔片）
+  let gr = null;
+  if (!sh) { gr = c.createLinearGradient(-20, -28, 20, -12); gr.addColorStop(0, dead ? '#6b5a34' : '#f0cf7a'); gr.addColorStop(.5, dead ? '#46391f' : '#c79a3b'); gr.addColorStop(1, dead ? '#1d180e' : '#8a6420'); }
+  c.fillStyle = sh ? 'rgba(0,0,0,.5)' : gr; c.beginPath(); c.moveTo(-16, -13); c.lineTo(16, -13); c.lineTo(21, -23); c.lineTo(15, -30); c.lineTo(-15, -30); c.lineTo(-21, -23); c.closePath(); c.fill();
+  if (!sh) { c.strokeStyle = 'rgba(0,0,0,.25)'; c.lineWidth = 1; c.beginPath(); c.moveTo(-18, -22); c.lineTo(18, -22); c.moveTo(-9, -29); c.lineTo(-11, -14); c.moveTo(9, -29); c.lineTo(11, -14); c.stroke(); }
+  // 上段座艙
+  c.fillStyle = fill(dead ? '#3b3f46' : '#d4dbe8', '#2a2c31'); c.beginPath(); c.moveTo(-12, -30); c.lineTo(12, -30); c.lineTo(10, -48); c.lineTo(4, -53); c.lineTo(-4, -53); c.lineTo(-10, -48); c.closePath(); c.fill();
+  if (!sh) {
+    const wg = c.createLinearGradient(-6, -47, 6, -37); wg.addColorStop(0, dead ? '#222' : '#0c2236'); wg.addColorStop(1, dead ? '#111' : '#2a6d9a');
+    c.fillStyle = wg; c.beginPath(); c.ellipse(f * 1, -41, 6.5, 5.5, 0, 0, 7); c.fill();
+    if (!dead) { c.fillStyle = 'rgba(255,255,255,.35)'; c.beginPath(); c.ellipse(f * 1 - 2, -43, 2.4, 1.6, -.5, 0, 7); c.fill(); }
+    // 天線
+    c.strokeStyle = '#aab6cc'; c.lineWidth = 1.2; c.beginPath(); c.moveTo(-5, -53); c.lineTo(-9, -63); c.stroke(); c.beginPath(); c.arc(-9, -63, 1.6, 0, 7); c.stroke();
+  }
+  // RCS 噴嘴
+  c.fillStyle = fill('#5b667c', '#2b2d33'); for (const sd of [-1, 1]) { rr(c, sd * 12 - 3, -41, 6, 5, 1.5); c.fill(); }
+  // 砲管
+  c.fillStyle = fill('#7d889f', '#2b2d33'); rr(c, f > 0 ? 10 : -26, -26, 16, 4, 1.5); c.fill();
+  if (!sh && o.muzzle) {
+    const mx = f * 26;
+    c.globalCompositeOperation = 'lighter';
+    const mg = c.createRadialGradient(mx, -24, 1, mx, -24, 16); mg.addColorStop(0, 'rgba(255,255,220,1)'); mg.addColorStop(.4, 'rgba(255,200,90,.8)'); mg.addColorStop(1, 'rgba(255,120,30,0)');
+    c.fillStyle = mg; c.beginPath(); c.arc(mx, -24, 16, 0, 7); c.fill(); c.globalCompositeOperation = 'source-over';
+  }
+  c.restore();
+}
+
+/* ---------------- 實體 ---------------- */
+function drawRock(x, y, e, t) {
+  const rpx = 14 * S, seed = Math.round(e.x0 !== undefined ? e.x0 : e.x * 0 + 1) ;
+  const sd = Math.round(Math.abs(e.x0 || 0)) ;
+  ctx.save(); ctx.translate(x, y);
+  const N = 10; ctx.beginPath();
+  for (let i = 0; i < N; i++) { const a = i / N * 6.283, rr_ = rpx * (0.72 + 0.4 * hash(sd * 13 + i * 7)); const px = Math.cos(a) * rr_, py = Math.sin(a) * rr_ * .88; if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py); }
+  ctx.closePath();
+  const g = ctx.createRadialGradient(-rpx * .35, -rpx * .4, 4, 0, 0, rpx * 1.1); g.addColorStop(0, '#9aa0ad'); g.addColorStop(.6, '#5a5f6b'); g.addColorStop(1, '#24272f');
+  ctx.fillStyle = g; ctx.fill(); ctx.lineWidth = 1.5; ctx.strokeStyle = '#b8c0d0'; ctx.globalAlpha = .6; ctx.stroke(); ctx.globalAlpha = 1;
+  ctx.strokeStyle = 'rgba(10,12,18,.55)'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(-rpx * .25, -rpx * .2); ctx.lineTo(rpx * .1, rpx * .1); ctx.lineTo(rpx * .35, rpx * .02); ctx.stroke();
+  if (e.aux <= 1) { ctx.strokeStyle = 'rgba(255,170,80,.9)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-rpx * .1, -rpx * .6); ctx.lineTo(rpx * .05, -rpx * .15); ctx.lineTo(-rpx * .2, rpx * .2); ctx.lineTo(rpx * .1, rpx * .6); ctx.stroke(); }
+  // 警示反光點
+  ctx.fillStyle = 'rgba(255,90,100,' + (.4 + .4 * Math.sin(t * 5 + sd)) + ')'; ctx.beginPath(); ctx.arc(rpx * .5, -rpx * .5, 2.2, 0, 7); ctx.fill();
+  ctx.restore();
+}
+function drawDrone(x, y, e, t) {
+  const rx = 22, ry = 9; ctx.save(); ctx.translate(x, y + Math.sin(t * 6 + e.x) * 1.5);
+  // 旋翼殘影
+  ctx.fillStyle = 'rgba(180,200,255,.25)'; for (const sx of [-1, 1]) { ctx.beginPath(); ctx.ellipse(sx * 24, -12, 15 + Math.sin(t * 50) * 2, 2.6, 0, 0, 7); ctx.fill(); }
+  ctx.strokeStyle = '#3b4358'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-24, -11); ctx.lineTo(-10, -3); ctx.moveTo(24, -11); ctx.lineTo(10, -3); ctx.stroke();
+  const g = ctx.createLinearGradient(0, -ry, 0, ry); g.addColorStop(0, '#6b3a52'); g.addColorStop(1, '#2a1a28');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.ellipse(0, 0, rx, ry, 0, 0, 7); ctx.fill(); ctx.strokeStyle = '#c070a0'; ctx.lineWidth = 1.2; ctx.stroke();
+  ctx.fillStyle = '#1a1020'; ctx.beginPath(); ctx.ellipse(0, -3, 11, 6, 0, Math.PI, 0); ctx.fill();
+  const sc = Math.sin(t * 2.3 + e.x * .1) * 6; ctx.fillStyle = '#ff4466'; ctx.shadowColor = '#ff2255'; ctx.shadowBlur = 10; ctx.beginPath(); ctx.arc(sc, -2, 2.6, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+  const bl = Math.sin(t * 8) > 0.2; ctx.fillStyle = bl ? '#ff5a6a' : '#5a1a22'; ctx.beginPath(); ctx.arc(0, ry - 1, 2, 0, 7); ctx.fill();
+  ctx.restore();
+}
+function drawBullet(x, y, dir) {
+  const L = 22, g = ctx.createLinearGradient(x - dir * L, y, x, y); g.addColorStop(0, 'rgba(255,200,80,0)'); g.addColorStop(1, 'rgba(255,255,220,1)');
+  ctx.strokeStyle = g; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(x - dir * L, y); ctx.lineTo(x, y); ctx.stroke();
+  ctx.globalCompositeOperation = 'lighter'; ctx.fillStyle = 'rgba(255,200,100,.35)'; ctx.beginPath(); ctx.arc(x, y, 5, 0, 7); ctx.fill(); ctx.globalCompositeOperation = 'source-over';
+}
+function drawBoom(x, y, age) {
+  const u = clamp(age * 0.02 / 0.6, 0, 1), r = lerp(8, 72, 1 - Math.pow(1 - u, 2));
+  ctx.globalCompositeOperation = 'lighter';
+  const g = ctx.createRadialGradient(x, y, 0, x, y, r); g.addColorStop(0, 'rgba(255,255,230,' + (1 - u) + ')'); g.addColorStop(.3, 'rgba(255,190,70,' + (.9 * (1 - u)) + ')'); g.addColorStop(.65, 'rgba(255,80,30,' + (.55 * (1 - u)) + ')'); g.addColorStop(1, 'rgba(120,20,10,0)');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,220,160,' + (.6 * (1 - u)) + ')'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(x, y, r * 1.1, 0, 7); ctx.stroke();
+  ctx.globalCompositeOperation = 'source-over';
+}
+
+/* ---------------- 主場景 ---------------- */
+let cam = { x: 0, y: 0, init: false }, fxT = 0, lastPhase = -1, phaseT0 = 0, windStreaks = [];
+{ const r = mulberry(5); for (let i = 0; i < 60; i++) windStreaks.push({ x: r() * 600 - 300, y: r() * 340 - 170, s: .5 + r() }); }
+const w2s = (wx, wy) => [W / 2 + (wx - cam.x) * S, H / 2 - (wy - cam.y) * S];
+
+function drawTerrain(m, t) {
+  const half = W / 2 / S + 50, x0 = Math.max(0, Math.floor((cam.x - half) / m.step)), x1 = Math.min(m.n - 1, Math.ceil((cam.x + half) / m.step));
+  if (x1 <= x0) return;
+  ctx.beginPath();
+  for (let i = x0; i <= x1; i++) { const q = w2s(i * m.step, m.h[i]); if (i === x0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]); }
+  const qe = w2s(x1 * m.step, 0), qs = w2s(x0 * m.step, 0);
+  ctx.lineTo(qe[0], H + 40); ctx.lineTo(qs[0], H + 40); ctx.closePath();
+  const gy = w2s(0, m.hi)[1];
+  const g = ctx.createLinearGradient(0, Math.max(0, gy - 40), 0, H); g.addColorStop(0, '#5a5e6b'); g.addColorStop(.35, '#3a3d48'); g.addColorStop(1, '#14161d');
+  ctx.fillStyle = g; ctx.fill();
+  // 表面細節：碎石點
+  ctx.save(); ctx.clip();
+  for (let i = x0; i <= x1; i++) {
+    for (let k = 0; k < 4; k++) {
+      const wx = i * m.step + hash(i * 17 + k) * m.step, hh = groundOf(m, wx), depth = 6 + hash(i * 31 + k * 5) * 90;
+      const q = w2s(wx, hh); ctx.fillStyle = hash(i * 3 + k) > .5 ? 'rgba(160,168,185,.22)' : 'rgba(0,0,0,.25)';
+      const sz = 1 + hash(i * 11 + k * 3) * 2.4; ctx.fillRect(q[0], q[1] + depth * 0.9, sz, sz * .7);
+    }
+  }
+  ctx.restore();
+  // 表面亮緣
+  ctx.beginPath();
+  for (let i = x0; i <= x1; i++) { const q = w2s(i * m.step, m.h[i]); if (i === x0) ctx.moveTo(q[0], q[1]); else ctx.lineTo(q[0], q[1]); }
+  ctx.lineJoin = 'round'; ctx.strokeStyle = 'rgba(190,205,230,.5)'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = 'rgba(0,0,0,.25)'; ctx.lineWidth = 7; ctx.globalAlpha = .5; ctx.translate(0, 5); ctx.stroke(); ctx.translate(0, -5); ctx.globalAlpha = 1;
+}
+function drawPad(m, t, cur) {
+  const a = w2s(m.pad0, m.padH), b = w2s(m.pad1, m.padH);
+  if (b[0] < -50 || a[0] > W + 50) return;
+  const w = b[0] - a[0];
+  // 光束
+  const near = Math.abs(cam.x - m.padC) < 1600;
+  if (HINTS.padBeam && near) { const bg = ctx.createLinearGradient(0, a[1] - 260, 0, a[1]); bg.addColorStop(0, 'rgba(94,225,255,0)'); bg.addColorStop(1, 'rgba(94,225,255,.18)'); ctx.fillStyle = bg; ctx.fillRect(a[0] + 4, a[1] - 260, w - 8, 260); }
+  ctx.fillStyle = '#26324a'; ctx.fillRect(a[0], a[1] - 5, w, 9);
+  ctx.fillStyle = '#7fd8ff'; ctx.fillRect(a[0], a[1] - 5, w, 2);
+  ctx.fillStyle = 'rgba(255,255,255,.85)'; for (let i = 0; i < 6; i++) ctx.fillRect(a[0] + 10 + i * ((w - 30) / 5), a[1] - 3, 10, 2);
+  const n = 9;
+  for (let i = 0; i < n; i++) {
+    const on = ((Math.floor(t * 6) + i) % 3) === 0, x = a[0] + i * w / (n - 1);
+    ctx.fillStyle = on ? '#6dffb0' : '#1d4a35'; ctx.beginPath(); ctx.arc(x, a[1] - 8, i === 0 || i === n - 1 ? 3.4 : 2.2, 0, 7); ctx.fill();
+    if (on) { ctx.globalCompositeOperation = 'lighter'; const g = ctx.createRadialGradient(x, a[1] - 8, 0, x, a[1] - 8, 12); g.addColorStop(0, 'rgba(109,255,176,.6)'); g.addColorStop(1, 'rgba(109,255,176,0)'); ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, a[1] - 8, 12, 0, 7); ctx.fill(); ctx.globalCompositeOperation = 'source-over'; }
+  }
+  txt('LANDING PAD', (a[0] + b[0]) / 2, a[1] + 26, { size: 13, color: '#7fd8ff', align: 'center', weight: 700, alpha: .85 });
+}
+function drawRoute(m, cur, t) {
+  const warn = HINTS.corridor && cur && (cur.flags & 8), col = warn ? '255,200,87' : '94,225,255';
+  const half = W / 2 / S + 60, xa = Math.max(0, cam.x - half), xb = Math.min(m.world || 6400, cam.x + half);
+  if (xb <= xa) return;
+  const pts = []; for (let x = Math.floor(xa / 40) * 40; x <= xb + 40; x += 40) pts.push(x);
+  // 走廊
+  if (HINTS.corridor) {
+  ctx.beginPath();
+  pts.forEach((x, i) => { const q = w2s(x, routeOf(m, x) + m.corridor); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); });
+  for (let i = pts.length - 1; i >= 0; i--) { const q = w2s(pts[i], routeOf(m, pts[i]) - m.corridor); ctx.lineTo(q[0], q[1]); }
+  ctx.closePath(); ctx.fillStyle = 'rgba(' + col + ',.045)'; ctx.fill();
+  ctx.setLineDash([3, 7]); ctx.strokeStyle = 'rgba(' + col + ',.22)'; ctx.lineWidth = 1;
+  for (const sg of [1, -1]) { ctx.beginPath(); pts.forEach((x, i) => { const q = w2s(x, routeOf(m, x) + sg * m.corridor); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); }); ctx.stroke(); }
+  }
+  // 中線（流動虛線）
+  ctx.setLineDash([12, 9]); ctx.lineDashOffset = -t * 40; ctx.strokeStyle = 'rgba(' + col + ',.8)'; ctx.lineWidth = 2;
+  ctx.beginPath(); pts.forEach((x, i) => { const q = w2s(x, routeOf(m, x)); i ? ctx.lineTo(q[0], q[1]) : ctx.moveTo(q[0], q[1]); }); ctx.stroke();
+  ctx.setLineDash([]); ctx.lineDashOffset = 0;
+  // 箭頭
+  for (let x = Math.ceil(xa / 140) * 140; x < xb; x += 140) {
+    const y0 = routeOf(m, x - 10), y1 = routeOf(m, x + 10), q = w2s(x, routeOf(m, x)), ang = Math.atan2(-(y1 - y0), 20);
+    ctx.save(); ctx.translate(q[0], q[1]); ctx.rotate(ang); ctx.strokeStyle = 'rgba(' + col + ',.9)'; ctx.lineWidth = 2.4; ctx.beginPath(); ctx.moveTo(-6, -7); ctx.lineTo(4, 0); ctx.lineTo(-6, 7); ctx.stroke(); ctx.restore();
+  }
+  // 航點
+  m.wps.forEach((w, k) => {
+    if (w.x < xa - 40 || w.x > xb + 40) return;
+    const q = w2s(w.x, w.y), isNext = cur && k === cur.wp, past = cur && k < cur.wp;
+    ctx.save(); ctx.translate(q[0], q[1]);
+    if (isNext) { const p = 1 + .25 * Math.sin(t * 5); ctx.strokeStyle = 'rgba(255,200,87,.8)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, 16 * p, 0, 7); ctx.stroke(); }
+    ctx.rotate(Math.PI / 4); ctx.fillStyle = isNext ? '#ffc857' : past ? 'rgba(120,150,190,.55)' : '#5ee1ff'; ctx.fillRect(-5, -5, 10, 10); ctx.restore();
+    txt('WP' + (k + 1), q[0], q[1] - 22, { size: 12, color: isNext ? '#ffc857' : 'rgba(180,210,255,.7)', align: 'center', weight: 700, font: F_NUM });
+  });
+}
+function drawEntities(list, t) {
+  for (const e of list) {
+    const q = w2s(e.x, e.y);
+    if (q[0] < -80 || q[0] > W + 80 || q[1] < -80 || q[1] > H + 80) continue;
+    if (e.kind === 1) drawRock(q[0], q[1], e, t);
+    else if (e.kind === 2) drawDrone(q[0], q[1], e, t);
+  }
+  for (const e of list) {
+    const q = w2s(e.x, e.y);
+    if (e.kind === 3) drawBullet(q[0], q[1], e.dir || e.faceDir || 1);
+    else if (e.kind === 4) drawBoom(q[0], q[1], e.aux);
+  }
+}
+
+function interp(now) {
+  const c = net.cur; if (!c) return null;
+  const p = net.prev;
+  const r = Object.assign({}, c);
+  let a = 1;
+  if (p && p.phase === c.phase && Math.abs(p.x - c.x) < 60 && Math.abs(p.y - c.y) < 60) a = clamp((now - net.tCur) / Math.max(10, net.dt), 0, 1);
+  if (a < 1 && p) { for (const k of ['x', 'y', 'vx', 'vy', 'agl', 'theta', 'roll', 'pitch', 'thr', 'gear', 'fuel', 'wind', 'rcs', 'emLevel']) r[k] = lerp(p[k], c[k], a); }
+  r.ents = c.ents.map(e => {
+    let best = null, bd = 1e9;
+    if (p) for (const q of p.ents) { if (q.kind !== e.kind) continue; const d = Math.hypot(q.x - e.x, q.y - e.y); if (d < bd) { bd = d; best = q; } }
+    const lim = e.kind === 3 ? 14 : e.kind === 2 ? 28 : 4;
+    const o = Object.assign({}, e);
+    if (best && bd < lim) { o.x = lerp(best.x, e.x, a); o.y = lerp(best.y, e.y, a); o.dir = Math.sign(e.x - best.x) || (c.flags & 32 ? -1 : 1); }
+    else o.dir = (c.flags & 32) ? -1 : 1;
+    if (e.kind === 1) o.x0 = Math.round(e.x);
+    return o;
+  });
+  return r;
+}
+
+function updateCamera(r, m, dt, override) {
+  const gy = groundOf(m, r.x);
+  let tx = r.x + clamp(r.vx, -40, 40) * 1.6;
+  let ty = (r.y + gy) / 2;
+  ty = Math.min(ty, gy + 129); ty = Math.max(ty, r.y - 82);
+  if (override) { tx = r.x - 220 / S; ty = gy + 112; }
+  if (r.phase === 3) { tx = r.x; ty = gy + 40; }
+  if (!cam.init || override === 'snap') { cam.x = tx; cam.y = ty; cam.init = true; }
+  const k = 1 - Math.exp(-dt * 3.2);
+  cam.x += (tx - cam.x) * k; cam.y += (ty - cam.y) * (1 - Math.exp(-dt * 2.4));
+  // 硬性夾限：任何情況下著陸器都留在畫面內（高度突變時鏡頭追不上也一樣）
+  cam.x = clamp(cam.x, r.x - 150, r.x + 150); cam.y = clamp(cam.y, r.y - 85, r.y + 100);
+}
+
+function emitEffects(r, m, dt, t) {
+  const hasThrust = r.phase === 1 && r.thr > .05 && !(r.flags & 4);
+  const L = (lx, ly) => { // 著陸器局部座標(px) → 世界(m)
+    const c = Math.cos(rad(r.theta)), s = Math.sin(rad(r.theta)); const dx = lx, dy = ly + 26;
+    const rx = dx * c - dy * s, ry = dx * s + dy * c; return [r.x + rx / S * 1, r.y - (ry - 26) / S * 1]; };
+  // 引擎起火：火焰與濃煙，強度隨火勢
+  if (r.phase === 1 && r.emType && r.emLevel > 0.01) {
+    const lv = r.emLevel;
+    if (Math.random() < .35 + lv * 2.4) { const q = L((Math.random() - .5) * 22, -6 + Math.random() * 10); emit({ x: q[0], y: q[1], vx: (Math.random() - .5) * 8 + r.vx * .3, vy: 6 + Math.random() * 10 * (.5 + lv), life: .45 + Math.random() * .35, r0: 2 + lv * 3, r1: 1, a: .9, c: Math.random() < .5 ? '255,140,40' : '255,210,90', add: 1, fade: 1.2, drag: .6 }); }
+    if (Math.random() < .25 + lv * 1.4) { const q = L((Math.random() - .5) * 18, 6); emit({ x: q[0], y: q[1], vx: (Math.random() - .5) * 6 - r.wind * .2, vy: 3 + Math.random() * 6, life: 1.4 + Math.random() * 1.2, r0: 3, r1: 11 + lv * 10, a: .32 + lv * .2, c: '60,60,70', fade: 1.1, drag: .4 }); }
+  }
+  // 滅火劑噴灑
+  if (r.phase === 1 && r.spraying) for (let i = 0; i < 4; i++) { const q = L((Math.random() - .5) * 30, 12); emit({ x: q[0], y: q[1], vx: (Math.random() - .5) * 30, vy: -8 - Math.random() * 14, life: .5 + Math.random() * .4, r0: 2, r1: 7, a: .6, c: '235,245,255', add: 1, fade: 1.3, drag: 1.2 }); }
+  // 主引擎排氣火花
+  if (hasThrust && Math.random() < r.thr * 1.6) {
+    const q = L(0, 8), a = rad(r.theta);
+    emit({ x: q[0], y: q[1], vx: -Math.sin(a) * -30 * r.thr + (Math.random() - .5) * 8, vy: -26 * r.thr * Math.cos(a) - Math.random() * 8, life: .5, r0: 1.6, r1: .6, a: .8, c: '255,200,120', add: 1, fade: 1, drag: 1 });
+  }
+  // 揚塵
+  const gy = groundOf(m, r.x), agl = r.y - gy;
+  if (r.phase === 1 && hasThrust && agl < 70) {
+    const k = r.thr * (1 - agl / 70);
+    if (Math.random() < k * 2.2) { const dir = Math.random() < .5 ? -1 : 1; emit({ x: r.x + (Math.random() - .5) * 6, y: gy + .5, vx: dir * (14 + Math.random() * 36), vy: 1.5 + Math.random() * 6, life: 1.2 + Math.random(), r0: 3, r1: 15, a: .33 * k + .08, c: '170,175,190', fade: 1.2, drag: .8, flat: .8 }); }
+  }
+  // RCS
+  if (r.phase === 1 && Math.abs(r.rcs) > 5 && !(r.flags & 4) && Math.random() < Math.abs(r.rcs) / 100 * 2.2) {
+    const sd = r.rcs > 0 ? -1 : 1, q = L(sd * 12, -38);
+    emit({ x: q[0], y: q[1], vx: sd * (10 + Math.random() * 6) + r.vx * .6, vy: (Math.random() - .5) * 3, life: .35, r0: 2.2, r1: 5, a: .75, c: '200,225,255', add: 1, fade: 1.4, drag: 2 });
+  }
+  // 子彈槍口火花
+  if (r.flags & 2 && r.phase === 1) { const f = (r.flags & 32) ? -1 : 1, q = L(f * 26, -24); for (let i = 0; i < 2; i++) emit({ x: q[0], y: q[1], vx: f * (20 + Math.random() * 30), vy: (Math.random() - .5) * 14, life: .18, r0: 1.5, r1: .5, a: .9, c: '255,220,140', add: 1 }); }
+  // 墜毀後的煙
+  if (r.phase === 3 && Math.random() < dt * 40) emit({ x: r.x + (Math.random() - .5) * 8, y: groundOf(m, r.x) + 4, vx: (Math.random() - .5) * 6, vy: 8 + Math.random() * 6, life: 3 + Math.random() * 2, r0: 4, r1: 26, a: .35, c: '60,60,70', fade: 1.3, drag: .2 });
+  if (r.phase === 3 && Math.random() < dt * 14) emit({ x: r.x + (Math.random() - .5) * 14, y: groundOf(m, r.x) + 3, vx: (Math.random() - .5) * 10, vy: 6 + Math.random() * 8, life: .5, r0: 5, r1: 1, a: .8, c: '255,140,40', add: 1, drag: 1 });
+}
+function explode(r, m) {
+  const gy = groundOf(m, r.x);
+  for (const [r1, life] of [[130, .55], [80, .9], [190, .4]]) emit({ x: r.x, y: Math.max(r.y, gy) + 8, vx: 0, vy: 0, life, r0: 14, r1, a: .85, c: '255,170,70', add: 1, fade: 1.6 });
+  for (let i = 0; i < 110; i++) { const a = Math.random() * 6.283, v = 10 + Math.random() * 70; emit({ x: r.x, y: Math.max(r.y, gy) + 6, vx: Math.cos(a) * v, vy: Math.abs(Math.sin(a)) * v * .9 + 8, life: .8 + Math.random() * 1.2, r0: 2 + Math.random() * 4, r1: 1, a: 1, c: Math.random() < .5 ? '255,170,60' : '255,230,170', add: 1, g: -45, drag: .4 }); }
+  for (let i = 0; i < 26; i++) { const a = Math.random() * 3.14, v = 15 + Math.random() * 55; emit({ x: r.x, y: Math.max(r.y, gy) + 6, vx: Math.cos(a) * v * 1.2, vy: Math.sin(a) * v, life: 2.2 + Math.random() * 1.6, r0: 2.4, r1: 2, a: 1, c: '70,72,80', g: -50, drag: .1 }); }
+  for (let i = 0; i < 16; i++) emit({ x: r.x + (Math.random() - .5) * 10, y: Math.max(r.y, gy) + 6, vx: (Math.random() - .5) * 20, vy: 5 + Math.random() * 15, life: 3 + Math.random() * 2, r0: 10, r1: 44, a: .45, c: '55,55,62', fade: 1.5, drag: .5 });
+}
+
+function drawWind(r, dt, t) {
+  const w = r.wind; if (Math.abs(w) < .4) return;
+  for (const s of windStreaks) {
+    s.x += w * 6 * s.s * dt; const wx = cam.x + s.x, left = cam.x - W / 2 / S - 10;
+    if (s.x > 330) s.x -= 660; if (s.x < -330) s.x += 660;
+    const q = w2s(cam.x + s.x, cam.y + s.y), len = 8 + Math.abs(w) * 3 * s.s;
+    ctx.strokeStyle = 'rgba(190,210,245,' + Math.min(.28, .06 + Math.abs(w) * .02) + ')'; ctx.lineWidth = 1.1;
+    ctx.beginPath(); ctx.moveTo(q[0], q[1]); ctx.lineTo(q[0] - Math.sign(w) * len, q[1] + len * .06); ctx.stroke();
+  }
+}
+
+function drawMainScene(r, m, dt, t, mode) {
+  drawSky(cam.x, cam.y, t);
+  // 遠景山丘
+  { ctx.beginPath(); const base = w2s(0, 0)[1]; ctx.moveTo(0, H);
+    for (let sx = 0; sx <= W; sx += 40) { const wx = (cam.x * .5 + (sx - W / 2) / S * .5); const h = 60 + 36 * Math.sin(wx * .012 + 1) + 22 * Math.sin(wx * .031); ctx.lineTo(sx, Math.min(H, w2s(0, m.lo - 15 + h * .35)[1])); }
+    ctx.lineTo(W, H); ctx.closePath(); ctx.fillStyle = 'rgba(30,36,56,.7)'; ctx.fill(); }
+  drawTerrain(m, t);
+  if (HINTS.route) drawRoute(m, r, t);
+  drawPad(m, t, r);
+  drawWind(r, dt, t);
+  drawParts(false, w2s);
+  drawEntities(r.ents, t);
+  // 著陸器
+  const q = w2s(r.x, r.y), face = (r.flags & 32) ? -1 : 1;
+  const bob = r.phase === 0 ? Math.sin(t * 2) * 2.5 : 0;
+  if (r.phase === 3) {
+    drawLander(ctx, { x: q[0], y: q[1] + 2, rot: clamp(r.theta, -50, 50) * .6 + 14, gear: r.gear, thr: 0, facing: face, t, dead: true, scale: 1 });
+  } else if (r.phase !== 2) {
+    drawLander(ctx, { x: q[0], y: q[1] + bob, rot: r.theta, gear: r.gear, thr: r.thr, out: r.flags & 4, facing: face, muzzle: r.flags & 2, t, scale: 1 });
+  }
+  drawParts(true, w2s);
+}
+
+/* ---------------- 地表場景（著陸成功） ---------------- */
+function drawSurface(r, t, tl) {
+  const g = ctx.createLinearGradient(0, 0, 0, 440); g.addColorStop(0, '#010208'); g.addColorStop(1, '#0c1226'); ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  for (const s of stars) { const tw = .5 + .5 * Math.sin(t * (1 + s.c * 2) + s.p); if (s.y > 440) continue; ctx.globalAlpha = .75 * tw; ctx.fillStyle = '#fff'; ctx.fillRect(s.x, s.y * 440 / H, s.s * 1.3, s.s * 1.3); }
+  ctx.globalAlpha = 1;
+  drawEarth(800, 160, 78, 1);
+  const HZ = 430;
+  const layer = (seed, amp, base, col, f) => { ctx.beginPath(); ctx.moveTo(0, HZ + 4); for (let x = 0; x <= W; x += 16) { const hh = base + amp * (Math.sin(x * f + seed) * .5 + .5) * (.6 + .4 * Math.sin(x * f * 2.7 + seed * 3)) + amp * .35 * Math.sin(x * f * 6.1 + seed); ctx.lineTo(x, HZ - Math.max(0, hh)); } ctx.lineTo(W, HZ + 4); ctx.closePath(); ctx.fillStyle = col; ctx.fill(); };
+  layer(1.3, 52, 10, '#1b2034', .0048); layer(4.1, 30, 4, '#262c42', .009);
+  // 地面
+  const gg = ctx.createLinearGradient(0, HZ, 0, H); gg.addColorStop(0, '#3b3f4d'); gg.addColorStop(.35, '#2b2e3a'); gg.addColorStop(1, '#14161d'); ctx.fillStyle = gg; ctx.fillRect(0, HZ, W, H - HZ);
+  const rn = mulberry(99);
+  for (let i = 0; i < 20; i++) { // 隕石坑（透視）
+    const d = Math.pow(rn(), 1.6), y = HZ + 12 + d * 270, k = .25 + d * 1.5, x = rn() * W, rx = (14 + rn() * 36) * k;
+    if (x > 500 && x < 1100 && y > 520 && y < 680) continue;
+    ctx.fillStyle = 'rgba(8,9,14,.55)'; ctx.beginPath(); ctx.ellipse(x, y, rx, rx * .26, 0, 0, 7); ctx.fill();
+    ctx.strokeStyle = 'rgba(180,190,210,.35)'; ctx.lineWidth = 1.4 * k; ctx.beginPath(); ctx.ellipse(x, y - .5, rx, rx * .26, 0, Math.PI * 1.05, Math.PI * 1.95); ctx.stroke();
+  }
+  for (let i = 0; i < 50; i++) { const d = Math.pow(rn(), 1.4), y = HZ + 6 + d * 280, k = .25 + d * 1.4, x = rn() * W, s = (2 + rn() * 6) * k; if (x > 500 && x < 1100 && y > 540 && y < 680) continue; ctx.fillStyle = 'rgba(95,100,115,.9)'; ctx.beginPath(); ctx.ellipse(x, y, s, s * .55, 0, 0, 7); ctx.fill(); ctx.fillStyle = 'rgba(0,0,0,.3)'; ctx.beginPath(); ctx.ellipse(x - s * .9, y + s * .3, s * 1.1, s * .3, 0, 0, 7); ctx.fill(); }
+  // 降落台
+  const px = 820, py = 640;
+  ctx.fillStyle = 'rgba(0,0,0,.35)'; ctx.beginPath(); ctx.ellipse(px - 20, py + 12, 270, 40, 0, 0, 7); ctx.fill();
+  ctx.fillStyle = '#1b2538'; ctx.beginPath(); ctx.moveTo(px - 210, py - 36); ctx.lineTo(px + 210, py - 36); ctx.lineTo(px + 290, py + 30); ctx.lineTo(px - 290, py + 30); ctx.closePath(); ctx.fill();
+  const tg = ctx.createLinearGradient(0, py - 36, 0, py + 30); tg.addColorStop(0, '#34445f'); tg.addColorStop(1, '#222d44'); ctx.fillStyle = tg; ctx.beginPath(); ctx.moveTo(px - 200, py - 34); ctx.lineTo(px + 200, py - 34); ctx.lineTo(px + 276, py + 26); ctx.lineTo(px - 276, py + 26); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#7fd8ff'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 3.4; ctx.beginPath(); ctx.ellipse(px, py - 4, 120, 22, 0, 0, 7); ctx.stroke();
+  ctx.strokeStyle = 'rgba(255,255,255,.5)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(px - 160, py - 4); ctx.lineTo(px + 160, py - 4); ctx.moveTo(px, py - 24); ctx.lineTo(px, py + 18); ctx.stroke();
+  for (const [dx, dy] of [[-200, -34], [200, -34], [-276, 26], [276, 26]]) { const on = Math.sin(t * 5 + dx) > 0; ctx.fillStyle = on ? '#6dffb0' : '#1d4a35'; ctx.beginPath(); ctx.arc(px + dx, py + dy, 4, 0, 7); ctx.fill(); }
+  // 旗幟
+  const fx = 1080, fy = 612; ctx.strokeStyle = '#cfd6e6'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(fx, fy); ctx.lineTo(fx, fy - 128); ctx.stroke();
+  ctx.fillStyle = '#e8f0ff'; ctx.beginPath(); ctx.arc(fx, fy - 130, 3, 0, 7); ctx.fill();
+  ctx.fillStyle = '#12243f'; ctx.beginPath(); ctx.moveTo(fx, fy - 124); ctx.quadraticCurveTo(fx + 30, fy - 118, fx + 62, fy - 124); ctx.lineTo(fx + 62, fy - 84); ctx.quadraticCurveTo(fx + 30, fy - 78, fx, fy - 84); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#5ee1ff'; ctx.lineWidth = 2; ctx.stroke();
+  ctx.fillStyle = '#5ee1ff'; ctx.beginPath(); ctx.moveTo(fx + 16, fy - 108); ctx.lineTo(fx + 42, fy - 114); ctx.lineTo(fx + 30, fy - 94); ctx.closePath(); ctx.fill();
+  ctx.fillStyle = 'rgba(0,0,0,.4)'; ctx.beginPath(); ctx.ellipse(fx - 30, fy + 3, 60, 4, 0, 0, 7); ctx.fill();
+  // 著陸器 + 長影子
+  const settle = Math.min(1, tl / .5), sy = py - 14 + Math.sin(settle * 3.14) * -1 * (1 - settle) * 3 + (1 - settle) * -4;
+  ctx.save(); ctx.beginPath(); ctx.rect(0, HZ, W, H); ctx.clip();
+  ctx.save(); ctx.translate(px, sy); ctx.transform(1, 0, 1.5, -.34, 0, 0); drawLander(ctx, { x: 0, y: 0, gear: 1, thr: 0, facing: 1, t, scale: 2.1, shadow: true }); ctx.restore(); ctx.restore();
+  drawLander(ctx, { x: px, y: sy, gear: 1, thr: 0, facing: 1, t, scale: 2.1 });
+  // 揚塵殘留
+  drawParts(true, null);
+}
+function spawnLandDust() {
+  for (let i = 0; i < 160; i++) { const dir = Math.random() < .5 ? -1 : 1, v = 30 + Math.random() * 190; emit({ sp: 1, x: 820 + dir * Math.random() * 40, y: 636 + Math.random() * 14, vx: dir * v, vy: -Math.random() * 14, life: 2.6 + Math.random() * 2.6, r0: 6, r1: 26 + Math.random() * 22, a: .32, c: '170,176,192', fade: 1.4, drag: 1.2, flat: .32 }); }
+}
+
+/* ---------------- HUD ---------------- */
+function meter(x, y, w, h, v, c1, c2, o) {
+  o = o || {};
+  rr(ctx, x, y, w, h, h / 2); ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fill();
+  const fw = Math.max(0, Math.min(1, v)) * w;
+  if (fw > 1) { ctx.save(); rr(ctx, x, y, w, h, h / 2); ctx.clip(); const g = ctx.createLinearGradient(x, 0, x + w, 0); g.addColorStop(0, c1); g.addColorStop(1, c2); ctx.fillStyle = g; ctx.fillRect(x, y, fw, h); ctx.restore(); }
+  ctx.strokeStyle = 'rgba(255,255,255,.22)'; ctx.lineWidth = 1; for (let i = 1; i < 4; i++) { ctx.beginPath(); ctx.moveTo(x + w * i / 4, y + 2); ctx.lineTo(x + w * i / 4, y + h - 2); ctx.stroke(); }
+}
+function hudTop(r, m, t) {
+  panel(16, 16, 300, 116);
+  const lowFuel = HINTS.lowFuel && ((r.flags & 16) || r.fuel < 20), blink = Math.sin(t * 9) > 0;
+  txt('燃料', 30, 40, { size: 13, color: COL.dim, weight: 600 });
+  txt(r.fuel.toFixed(0) + '%', 302, 40, { size: 15, color: lowFuel ? COL.bad : COL.ink, align: 'right', font: F_NUM, weight: 700 });
+  meter(30, 48, 272, 14, r.fuel / 100, lowFuel ? '#ff5a6a' : '#2fd6a4', lowFuel ? '#ff9a6a' : '#7dffcb');
+  if (lowFuel && blink) txt('燃料不足', 140, 40, { size: 12, color: COL.bad, weight: 700 });
+  txt('引擎輸出', 30, 84, { size: 13, color: COL.dim, weight: 600 });
+  const out = r.flags & 4;
+  txt(out ? '熄火' : (r.thr * 100).toFixed(0) + '%', 302, 84, { size: 15, color: out ? COL.bad : COL.ink, align: 'right', font: F_NUM, weight: 700 });
+  meter(30, 92, 272, 14, out ? 0 : r.thr, '#ff9a3c', '#ffe27a');
+  txt('機體', 30, 124, { size: 13, color: COL.dim, weight: 600 });
+  const hm = m ? m.hullMax : 3;
+  for (let i = 0; i < hm; i++) { const x = 84 + i * 26; ctx.fillStyle = i < r.hull ? '#5ee1ff' : 'rgba(255,255,255,.12)'; ctx.beginPath(); ctx.moveTo(x, 112); ctx.lineTo(x + 9, 112); ctx.lineTo(x + 9, 120); ctx.lineTo(x + 4.5, 126); ctx.lineTo(x, 120); ctx.closePath(); ctx.fill(); }
+}
+function hudMinimap(r, m, t) {
+  const X = 858, Y = 16, Pw = 406, Ph = 116;
+  panel(X, Y, Pw, Ph);
+  txt(HINTS.route ? '引導前進地圖' : '地形地圖', X + 14, Y + 20, { size: 12, color: COL.dim, weight: 700 });
+  const mx = X + 12, my = Y + 28, mw = Pw - 24, mh = Ph - 40, world = m.world || 6400;
+  const lo = m.lo - 20, hi = m.hi + 30, sx = x => mx + x / world * mw, sy = y => my + mh - (y - lo) / (hi - lo) * mh;
+  ctx.save(); rr(ctx, mx, my, mw, mh, 6); ctx.clip();
+  ctx.fillStyle = 'rgba(0,0,0,.28)'; ctx.fillRect(mx, my, mw, mh);
+  ctx.beginPath(); ctx.moveTo(mx, my + mh); for (let i = 0; i < m.n; i++) ctx.lineTo(sx(i * m.step), sy(m.h[i])); ctx.lineTo(mx + mw, my + mh); ctx.closePath(); ctx.fillStyle = 'rgba(120,130,155,.55)'; ctx.fill();
+  const warn = HINTS.corridor && (r.flags & 8), col = warn ? '255,200,87' : '94,225,255';
+  if (HINTS.route) { ctx.strokeStyle = 'rgba(' + col + ',.9)'; ctx.lineWidth = 1.6; ctx.setLineDash([4, 3]); ctx.beginPath(); m.wps.forEach((w, i) => i ? ctx.lineTo(sx(w.x), sy(w.y)) : ctx.moveTo(sx(w.x), sy(w.y))); ctx.stroke(); ctx.setLineDash([]);
+  m.wps.forEach((w, k) => { ctx.fillStyle = k === r.wp ? '#ffc857' : k < r.wp ? 'rgba(130,150,185,.6)' : '#5ee1ff'; ctx.beginPath(); ctx.arc(sx(w.x), sy(w.y), k === r.wp ? 3.6 : 2.4, 0, 7); ctx.fill(); }); }
+  // 降落台
+  ctx.fillStyle = '#6dffb0'; ctx.fillRect(sx(m.pad0) - 2, sy(m.padH) - 3, Math.max(4, sx(m.pad1) - sx(m.pad0) + 4), 3);
+  // 視窗
+  const half = W / 2 / S; ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fillRect(sx(r.x - half), my, sx(r.x + half) - sx(r.x - half), mh); ctx.strokeStyle = 'rgba(255,255,255,.3)'; ctx.lineWidth = 1; ctx.strokeRect(sx(r.x - half), my + .5, sx(r.x + half) - sx(r.x - half), mh - 1);
+  for (const e of r.ents) { if (e.kind === 1 || e.kind === 2) { ctx.fillStyle = '#ff5a6a'; ctx.beginPath(); ctx.arc(sx(e.x), sy(e.y), 2.2, 0, 7); ctx.fill(); } }
+  // 本機
+  const bx = sx(r.x), by = clamp(sy(r.y), my + 5, my + mh - 5); ctx.save(); ctx.translate(bx, by); ctx.rotate(rad(r.theta) + ((r.flags & 32) ? -Math.PI / 2 : Math.PI / 2)); ctx.fillStyle = '#fff'; ctx.shadowColor = '#5ee1ff'; ctx.shadowBlur = 6; ctx.beginPath(); ctx.moveTo(0, -6); ctx.lineTo(4, 4); ctx.lineTo(0, 2); ctx.lineTo(-4, 4); ctx.closePath(); ctx.fill(); ctx.restore();
+  ctx.restore();
+  if (warn) { const bl = Math.sin(t * 8) > -.3; txt('⚠ 偏離航線', X + Pw - 14, Y + 20, { size: 13, color: bl ? COL.warn : 'rgba(255,200,87,.3)', align: 'right', weight: 700 }); }
+  else if (HINTS.route && HINTS.corridor) txt('航線正常', X + Pw - 14, Y + 20, { size: 12, color: 'rgba(94,225,255,.7)', align: 'right', weight: 600 });
+}
+function hudAttitude(r, m, t) {
+  panel(16, 530, 326, 182);
+  txt('姿態儀', 30, 551, { size: 12, color: COL.dim, weight: 700 }); txt('航向儀', 182, 551, { size: 12, color: COL.dim, weight: 700 });
+  const cx = 96, cy = 628, R = 60;
+  ctx.save(); ctx.beginPath(); ctx.arc(cx, cy, R, 0, 7); ctx.clip();
+  ctx.translate(cx, cy); ctx.rotate(-rad(r.theta));
+  const py = clamp(r.pitch, -40, 40) * 1.1;
+  const sg = ctx.createLinearGradient(0, -R * 2, 0, py); sg.addColorStop(0, '#0b2a55'); sg.addColorStop(1, '#2e6fb8'); ctx.fillStyle = sg; ctx.fillRect(-R * 2, -R * 2, R * 4, R * 2 + py);
+  const gg = ctx.createLinearGradient(0, py, 0, R * 2); gg.addColorStop(0, '#7a6244'); gg.addColorStop(1, '#2c2418'); ctx.fillStyle = gg; ctx.fillRect(-R * 2, py, R * 4, R * 2);
+  ctx.strokeStyle = '#fff'; ctx.lineWidth = 2; ctx.beginPath(); ctx.moveTo(-R * 2, py); ctx.lineTo(R * 2, py); ctx.stroke();
+  ctx.lineWidth = 1.3; ctx.fillStyle = '#fff'; ctx.font = '600 9px ' + F_NUM; ctx.textAlign = 'center';
+  for (let a = -30; a <= 30; a += 10) { if (!a) continue; const y = py - a * 1.1, w = a % 20 === 0 ? 18 : 10; ctx.beginPath(); ctx.moveTo(-w, y); ctx.lineTo(w, y); ctx.stroke(); if (a % 20 === 0) { ctx.fillText(Math.abs(a), -w - 9, y + 3); ctx.fillText(Math.abs(a), w + 9, y + 3); } }
+  ctx.restore();
+  // 傾斜刻度（固定）
+  ctx.save(); ctx.translate(cx, cy);
+  const lt = m ? m.limTilt : 10;
+  if (HINTS.tiltLimitArc) { ctx.strokeStyle = 'rgba(109,255,176,.9)'; ctx.lineWidth = 5; ctx.beginPath(); ctx.arc(0, 0, R + 4, rad(-90 - lt), rad(-90 + lt)); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(255,255,255,.75)'; ctx.lineWidth = 1.5;
+  for (const a of [-45, -30, -20, -10, 0, 10, 20, 30, 45]) { const q = rad(a - 90), L = a % 30 === 0 || a === 0 ? 9 : 6; ctx.beginPath(); ctx.moveTo(Math.cos(q) * (R + 1), Math.sin(q) * (R + 1)); ctx.lineTo(Math.cos(q) * (R - L), Math.sin(q) * (R - L)); ctx.stroke(); }
+  ctx.strokeStyle = 'rgba(160,200,255,.5)'; ctx.lineWidth = 2; ctx.beginPath(); ctx.arc(0, 0, R, 0, 7); ctx.stroke();
+  // 指針（隨著陸器旋轉）
+  ctx.save(); ctx.rotate(-rad(r.theta)); ctx.fillStyle = '#ffc857'; ctx.beginPath(); ctx.moveTo(0, -R + 1); ctx.lineTo(-5, -R + 11); ctx.lineTo(5, -R + 11); ctx.closePath(); ctx.fill(); ctx.restore();
+  // 機體符號
+  ctx.strokeStyle = '#ffc857'; ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(-34, 0); ctx.lineTo(-12, 0); ctx.lineTo(-6, 7); ctx.moveTo(34, 0); ctx.lineTo(12, 0); ctx.lineTo(6, 7); ctx.stroke();
+  ctx.fillStyle = '#ffc857'; ctx.beginPath(); ctx.arc(0, 0, 2.6, 0, 7); ctx.fill();
+  ctx.restore();
+  txt('傾角 ' + (r.theta >= 0 ? '+' : '') + r.theta.toFixed(1) + '°', cx, 704, { size: 13, color: HINTS.limitColors ? (Math.abs(r.theta) <= lt ? COL.good : COL.warn) : COL.ink, align: 'center', font: F_NUM, weight: 700 });
+  // 航向儀
+  const hx = 262, hy = 632, HR = 50, hdg = ((90 + r.theta) % 360 + 360) % 360;
+  ctx.save(); ctx.translate(hx, hy);
+  const rg = ctx.createRadialGradient(0, 0, 8, 0, 0, HR); rg.addColorStop(0, 'rgba(20,32,56,.9)'); rg.addColorStop(1, 'rgba(8,14,28,.9)'); ctx.fillStyle = rg; ctx.beginPath(); ctx.arc(0, 0, HR, 0, 7); ctx.fill();
+  ctx.strokeStyle = 'rgba(160,200,255,.5)'; ctx.lineWidth = 2; ctx.stroke();
+  for (let a = 0; a < 360; a += 10) { const q = rad(a - hdg - 90), maj = a % 30 === 0, L = maj ? 9 : 5; ctx.strokeStyle = maj ? '#fff' : 'rgba(255,255,255,.5)'; ctx.lineWidth = maj ? 1.6 : 1; ctx.beginPath(); ctx.moveTo(Math.cos(q) * HR, Math.sin(q) * HR); ctx.lineTo(Math.cos(q) * (HR - L), Math.sin(q) * (HR - L)); ctx.stroke();
+    if (maj) { const lab = { 0: 'N', 90: 'E', 180: 'S', 270: 'W' }[a] || pad2(a / 10); ctx.fillStyle = a % 90 === 0 ? '#ffc857' : '#a9bbd8'; ctx.font = '700 ' + (a % 90 === 0 ? 11 : 9) + 'px ' + F_NUM; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.fillText(lab, Math.cos(q) * (HR - 18), Math.sin(q) * (HR - 18)); } }
+  // 機首（面向）標記與航點方位
+  const nose = (r.flags & 32) ? 270 : 90; { const q = rad(nose - hdg - 90); ctx.fillStyle = '#5ee1ff'; ctx.beginPath(); ctx.arc(Math.cos(q) * (HR + 1), Math.sin(q) * (HR + 1), 3.6, 0, 7); ctx.fill(); }
+  let bear = null;
+  if (HINTS.route && m && m.wps.length) { const w = m.wps[Math.min(r.wp, m.wps.length - 1)]; bear = ((Math.atan2(w.x - r.x, w.y - r.y) * 180 / Math.PI) % 360 + 360) % 360; const q = rad(bear - hdg - 90); ctx.save(); ctx.translate(Math.cos(q) * (HR - 1), Math.sin(q) * (HR - 1)); ctx.rotate(Math.PI / 4); ctx.fillStyle = '#ffc857'; ctx.fillRect(-4, -4, 8, 8); ctx.restore(); }
+  ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.moveTo(0, -HR - 5); ctx.lineTo(-5, -HR + 6); ctx.lineTo(5, -HR + 6); ctx.closePath(); ctx.fill();
+  // 中央機體小圖
+  ctx.fillStyle = 'rgba(255,255,255,.9)'; ctx.beginPath(); ctx.moveTo(0, -10); ctx.lineTo(6, 8); ctx.lineTo(0, 4); ctx.lineTo(-6, 8); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  txt('HDG ' + (hdg < 100 ? '0' : '') + hdg.toFixed(0).padStart(2, '0') + '°' + (bear != null ? '  ◆' + bear.toFixed(0) + '°' : ''), hx, 704, { size: 12, color: COL.ink, align: 'center', font: F_NUM, weight: 700 });
+}
+function hudReadouts(r, m, t) {
+  const X = 352, Y = 566, Pw = 468, Ph = 146; panel(X, Y, Pw, Ph);
+  const spd = Math.hypot(r.vx, r.vy), desc = -r.vy, dist = m ? m.padC - r.x : 0;
+  const lowAgl = r.agl < 150, descBad = HINTS.limitColors && m && desc > m.limVy && lowAgl, vxBad = HINTS.limitColors && m && Math.abs(r.vx) > m.limVx && r.agl < 40;
+  const cells = [
+    ['速度', spd.toFixed(1), 'm/s', COL.ink], ['水平速度', (r.vx >= 0 ? '+' : '') + r.vx.toFixed(1), 'm/s', vxBad ? COL.bad : COL.ink], ['下降率', desc.toFixed(1), 'm/s', descBad ? COL.bad : desc > 0 ? COL.ink : COL.dim],
+    ['高度 AGL', r.agl.toFixed(0), 'm', HINTS.limitColors && r.agl < 30 ? COL.warn : COL.ink], ['海拔', r.y.toFixed(0), 'm', COL.ink], ['距降落台', (dist >= 0 ? '' : '−') + Math.abs(dist).toFixed(0), 'm', HINTS.limitColors && Math.abs(dist) < 80 ? COL.good : COL.ink],
+    ['風速', (r.wind >= 0 ? '→ ' : '← ') + Math.abs(r.wind).toFixed(1), 'm/s', COL.ink], ['時間', fmtTime(r.time), '', COL.ink], ['分數', String(r.score), '', COL.accent]
+  ];
+  cells.forEach((c, i) => {
+    const col = i % 3, row = (i / 3) | 0, x = X + 18 + col * 150, y = Y + 14 + row * 44;
+    txt(c[0], x, y + 10, { size: 11, color: COL.dim, weight: 600 });
+    txt(c[1], x, y + 34, { size: 22, color: c[3], font: F_NUM, weight: 700 });
+    if (c[2]) { ctx.font = '700 22px ' + F_NUM; const w = ctx.measureText(c[1]).width; txt(c[2], x + w + 4, y + 34, { size: 11, color: COL.dim, font: F_NUM }); }
+  });
+}
+function hudSystem(r, m, t) {
+  const X = 836, Y = 566, Pw = 428, Ph = 146; panel(X, Y, Pw, Ph);
+  txt('系統', X + 16, Y + 22, { size: 12, color: COL.dim, weight: 700 });
+  // 起落架 + LED
+  const moving = r.gear > .02 && r.gear < .98, down = r.gear >= .98;
+  const ledOn = down || (moving && Math.sin(t * 16) > 0);
+  ctx.fillStyle = ledOn ? '#ff3b4a' : '#3a1218'; ctx.shadowColor = '#ff3b4a'; ctx.shadowBlur = ledOn ? 14 : 0; ctx.beginPath(); ctx.arc(X + 30, Y + 48, 7, 0, 7); ctx.fill(); ctx.shadowBlur = 0;
+  txt('起落架', X + 48, Y + 53, { size: 14, weight: 600 });
+  txt(down ? '已放下' : moving ? '運作中…' : '收起', X + 130, Y + 53, { size: 14, color: down ? COL.good : moving ? COL.warn : COL.dim, weight: 700 });
+  meter(X + 210, Y + 42, 198, 10, r.gear, '#5ee1ff', '#6dffb0');
+  txt('LED', X + 28, Y + 70, { size: 9, color: 'rgba(255,90,100,.7)', align: 'center', font: F_NUM, weight: 700 });
+  // 航點
+  const w = m.wps[Math.min(r.wp, m.wps.length - 1)];
+  if (HINTS.route && w) { const d = Math.hypot(w.x - r.x, w.y - r.y), dev = r.y - routeOf(m, r.x); txt('下一航點', X + 16, Y + 96, { size: 12, color: COL.dim, weight: 600 }); txt('WP' + (Math.min(r.wp, m.wps.length - 1) + 1) + '  ' + d.toFixed(0) + ' m', X + 90, Y + 97, { size: 15, color: COL.warn, font: F_NUM, weight: 700 });
+    if (HINTS.corridor) { txt('航線偏差', X + 220, Y + 96, { size: 12, color: COL.dim, weight: 600 }); txt((dev >= 0 ? '+' : '−') + Math.abs(dev).toFixed(0) + ' m', X + 292, Y + 97, { size: 15, color: (r.flags & 8) ? COL.warn : COL.ink, font: F_NUM, weight: 700 }); } }
+  // 輸入
+  txt('Roll ' + (r.roll >= 0 ? '+' : '') + r.roll.toFixed(0) + '°', X + 16, Y + 126, { size: 13, color: COL.ink, font: F_NUM, weight: 600 });
+  txt('Pitch ' + (r.pitch >= 0 ? '+' : '') + r.pitch.toFixed(0) + '°', X + 110, Y + 126, { size: 13, color: COL.ink, font: F_NUM, weight: 600 });
+  txt('RCS', X + 220, Y + 126, { size: 12, color: COL.dim, weight: 600 });
+  const bx = X + 262, bw = 146; rr(ctx, bx, Y + 115, bw, 10, 5); ctx.fillStyle = 'rgba(255,255,255,.08)'; ctx.fill();
+  const v = clamp(r.rcs / 100, -1, 1); ctx.fillStyle = '#5ee1ff'; if (v >= 0) ctx.fillRect(bx + bw / 2, Y + 115, v * bw / 2, 10); else ctx.fillRect(bx + bw / 2 + v * bw / 2, Y + 115, -v * bw / 2, 10);
+  ctx.fillStyle = '#fff'; ctx.fillRect(bx + bw / 2 - 1, Y + 112, 2, 16);
+}
+function hudLanding(r, m, t) {
+  if (!HINTS.landingChecklist || !(r.flags & 64) || r.phase !== 1) return;
+  const X = 1020, Y = 150, Pw = 244, Ph = 170, ok = r.flags & 128;
+  panel(X, Y, Pw, Ph, { edge: ok ? 'rgba(109,255,176,.8)' : COL.edge, fill: ok ? 'rgba(10,40,28,.78)' : COL.panel });
+  txt('降落檢查', X + 16, Y + 24, { size: 13, color: COL.dim, weight: 700 });
+  txt(ok ? '可降落' : '尚未達標', X + Pw - 16, Y + 24, { size: 14, color: ok ? COL.good : COL.warn, align: 'right', weight: 700 });
+  const desc = -r.vy;
+  const rows = [
+    ['起落架', r.gear >= .98, r.gear >= .98 ? '已放下' : '未放下'],
+    ['傾角', Math.abs(r.theta) <= m.limTilt, Math.abs(r.theta).toFixed(1) + ' / ' + m.limTilt + '°'],
+    ['下降率', desc <= m.limVy, Math.max(0, desc).toFixed(1) + ' / ' + m.limVy.toFixed(1)],
+    ['水平速度', Math.abs(r.vx) <= m.limVx, Math.abs(r.vx).toFixed(1) + ' / ' + m.limVx.toFixed(1)],
+  ];
+  rows.forEach((rw, i) => { const y = Y + 52 + i * 28; ctx.fillStyle = rw[1] ? COL.good : COL.bad; ctx.beginPath(); ctx.arc(X + 24, y - 5, 8, 0, 7); ctx.fill(); ctx.strokeStyle = '#06101e'; ctx.lineWidth = 2.2; ctx.beginPath(); if (rw[1]) { ctx.moveTo(X + 20, y - 5); ctx.lineTo(X + 23, y - 2); ctx.lineTo(X + 28.5, y - 8); } else { ctx.moveTo(X + 20.5, y - 8.5); ctx.lineTo(X + 27.5, y - 1.5); ctx.moveTo(X + 27.5, y - 8.5); ctx.lineTo(X + 20.5, y - 1.5); } ctx.stroke();
+    txt(rw[0], X + 42, y, { size: 14, weight: 600 }); txt(rw[2], X + Pw - 16, y, { size: 13, color: rw[1] ? COL.good : COL.bad, align: 'right', font: F_NUM, weight: 700 }); });
+}
+
+function hudEmergency(r, m, t) {
+  if (!r.emType) { if (performance.now() - cmdNoteT < 2500 && cmdNote) txt(cmdNote, 1264, 150, { size: 12, color: COL.dim, align: 'right', weight: 600 }); return; }
+  const blink = Math.sin(t * 10) > 0, X = EXT.x, Y = EXT.y, Pw = EXT.w, Ph = EXT.h;
+  const lv = r.emLevel;
+  panel(X, Y, Pw, Ph, { fill: 'rgba(40,10,10,.86)', edge: blink ? COL.bad : 'rgba(255,90,106,.45)' });
+  txt('引擎起火', X + 16, Y + 26, { size: 17, color: COL.bad, weight: 800 });
+  txt('火勢 ' + Math.round(lv * 100) + '%', X + Pw - 16, Y + 26, { size: 15, color: lv > .6 ? COL.bad : COL.warn, align: 'right', font: F_NUM, weight: 700 });
+  meter(X + 16, Y + 36, Pw - 32, 12, lv, '#ffb347', '#ff3b3b');
+  if (HINTS.fireEta && r.eta >= 0) txt('約 ' + r.eta + ' 秒後爆炸', X + 16, Y + 66, { size: 12, color: COL.warn, weight: 700 });
+  // 滅火劑
+  const cx0 = X + 16;
+  txt('滅火劑', cx0, Y + 86, { size: 13, color: COL.dim, weight: 600 });
+  for (let i = 0; i < 3; i++) { const on = i < r.agent; ctx.fillStyle = on ? '#9fdcff' : 'rgba(255,255,255,.1)'; rr(ctx, cx0 + 62 + i * 26, Y + 74, 20, 16, 4); ctx.fill(); }
+  const can = r.agent > 0 && !r.spraying;
+  const bw = 196, bx = X + Pw - bw - 14, by = Y + 62;
+  rr(ctx, bx, by, bw, 32, 8); ctx.fillStyle = r.spraying ? 'rgba(120,200,255,.35)' : can ? (blink ? 'rgba(94,225,255,.34)' : 'rgba(94,225,255,.2)') : 'rgba(255,255,255,.07)'; ctx.fill();
+  ctx.strokeStyle = can ? COL.accent : 'rgba(255,255,255,.2)'; ctx.lineWidth = 1.5; ctx.stroke();
+  txt(r.spraying ? '噴灑中…' : r.agent <= 0 ? '滅火劑用完' : '噴灑滅火劑  [F]', bx + bw / 2, by + 21, { size: 14, align: 'center', weight: 700, color: can || r.spraying ? COL.ink : COL.dim });
+  if (r.emAllowed) txt('可選擇迫降（任何平坦地面，不限降落台）', X + 16, Y + 111, { size: 10.5, color: 'rgba(255,200,120,.8)', weight: 600 });
+  if (performance.now() - cmdNoteT < 2500 && cmdNote) txt(cmdNote, X + Pw - 14, Y + Ph + 16, { size: 12, color: COL.dim, align: 'right', weight: 600 });
+}
+function fireVignette(r, t) {
+  if (!r.emType || r.phase !== 1) return;
+  const a = (.12 + r.emLevel * .32) * (.75 + .25 * Math.sin(t * 8));
+  const g = ctx.createRadialGradient(W / 2, H / 2, H * .35, W / 2, H / 2, H * .85); g.addColorStop(0, 'rgba(255,40,30,0)'); g.addColorStop(1, 'rgba(255,40,30,' + a.toFixed(3) + ')');
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+}
+function banners(r) {
+  const list = [];
+  if (r.sys & 1) list.push(['MPU6050 故障（姿態輸入無效）', COL.bad]);
+  if (r.sys & 2) list.push(['校正中，請將板子放平不動…', COL.warn]);
+  if (r.flags & 4 && r.phase === 1) list.push(['引擎熄火：燃料耗盡', COL.bad]);
+  if (r.emType && r.phase === 1 && Math.sin(performance.now() / 1000 * 8) > -.3) list.push(['⚠ 警告：引擎起火！ 按 F 噴灑滅火劑，或立即迫降', COL.bad]);
+  let y = 66;
+  for (const b of list) { ctx.font = '700 15px ' + F_UI; const w = ctx.measureText(b[0]).width + 36; panel(W / 2 - w / 2, y - 20, w, 30, { fill: 'rgba(30,8,14,.82)', edge: b[1] }); txt(b[0], W / 2, y, { size: 15, color: b[1], align: 'center', weight: 700 }); y += 36; }
+}
+function statusLine(now) {
+  if (now - net.fpsT > 1000) { net.fps = net.fpsN * 1000 / (now - net.fpsT); net.fpsN = 0; net.fpsT = now; }
+  const crc = (net.replay ? net.crcReplay : parser.crcErr) || 0;
+  const t = '連線：' + net.src + (net.link ? '' : '（未連線）') + '  ·  ' + net.fps.toFixed(1) + ' 幀/秒  ·  CRC 錯誤 ' + crc + '  ·  地圖 ' + (net.map ? '✓' : '—');
+  txt(t, W / 2, 20, { size: 11, color: 'rgba(160,185,225,.75)', align: 'center', font: F_NUM, weight: 500 });
+}
+
+/* ---------------- 階段畫面 ---------------- */
+function dim(a) { ctx.fillStyle = 'rgba(2,5,12,' + a + ')'; ctx.fillRect(0, 0, W, H); }
+function screenTitle(r, m, t) {
+  dim(.38);
+  panel(48, 70, 560, 560, { fill: 'rgba(6,11,24,.84)', edge: 'rgba(94,225,255,.35)', r: 16 });
+  txt('LUNAR LANDER', 80, 112, { size: 13, color: COL.accent, weight: 700, font: F_NUM });
+  txt('星際迫降', 78, 176, { size: 62, weight: 800 });
+  txt('擊落障礙與敵人，精準降落在降落台。飛行中可能發生緊急狀況：', 80, 206, { size: 14, color: COL.dim });
+  txt('引擎起火時，按電腦鍵盤 F（或點畫面按鈕）噴灑滅火劑，或就近迫降。', 80, 228, { size: 14, color: COL.warn, weight: 600 });
+  const items = [
+    ['MPU6050 左右傾', '著陸器傾斜 / 航向調整'], ['MPU6050 前後傾', '前進 / 後退（姿態噴流 RCS）'], ['可變電阻', '引擎推力（高度）'],
+    ['微動開關 1', '起落架收放（紅色 LED 指示）'], ['微動開關 2', '開火'], ['降落條件', '放下起落架 · 傾角≤' + (m ? m.limTilt : 10) + '° · 下降≤' + (m ? m.limVy.toFixed(1) : '3.0') + ' · 水平≤' + (m ? m.limVx.toFixed(1) : '2.5') + ' m/s']
+  ];
+  items.forEach((it, i) => { const y = 262 + i * 52; ctx.fillStyle = 'rgba(94,225,255,.12)'; rr(ctx, 78, y - 22, 484, 40, 8); ctx.fill(); txt(it[0], 94, y + 3, { size: 14, color: COL.accent, weight: 700 }); txt(it[1], 250, y + 3, { size: it[0] === '降落條件' ? 12.5 : 14, weight: 500 }); });
+  const bl = .5 + .5 * Math.sin(t * 4);
+  txt('按下「微動開關 2（開火）」開始', 328, 596, { size: 20, color: COL.warn, align: 'center', weight: 800, alpha: .35 + .65 * bl });
+}
+function screenCrash(r, m, t, tl) {
+  const a = smooth((tl - .6) / .8); if (a <= 0) return; ctx.save(); ctx.globalAlpha = a;
+  dim(.18);
+  panel(400, 78, 480, 232, { fill: 'rgba(30,8,14,.88)', edge: 'rgba(255,90,106,.7)', r: 16 });
+  txt('墜毀', 640, 146, { size: 54, color: COL.bad, align: 'center', weight: 800 });
+  txt(CRASH_TXT[r.crash] || '任務失敗', 640, 184, { size: 24, align: 'center', weight: 700 });
+  txt(CRASH_HINT[r.crash] || '', 640, 210, { size: 13, color: COL.dim, align: 'center' });
+  txt('分數 ' + r.score + '   ·   時間 ' + fmtTime(r.time), 640, 246, { size: 16, align: 'center', font: F_NUM, weight: 600 });
+  if (tl > 2) txt('按下「微動開關 2（開火）」重新開始', 640, 290, { size: 17, color: COL.warn, align: 'center', weight: 800, alpha: .4 + .6 * (.5 + .5 * Math.sin(t * 4)) });
+  ctx.restore();
+}
+function screenLanded(r, m, t, tl) {
+  const a = smooth((tl - .5) / .7); ctx.save(); ctx.globalAlpha = a;
+  panel(48, 48, 392, 330, { fill: 'rgba(5,22,24,.86)', edge: 'rgba(109,255,176,.6)', r: 16 });
+  txt('MISSION COMPLETE', 76, 88, { size: 12, color: COL.good, weight: 700, font: F_NUM });
+  const emg = r.emLanding;
+  txt(emg ? '緊急迫降成功' : '著陸成功', 74, 146, { size: emg ? 44 : 52, color: emg ? COL.warn : COL.good, weight: 800 });
+  txt(emg ? '引擎起火，於平坦地面安全迫降' : '安全降落於指定降落台', 76, 176, { size: 14, color: COL.dim });
+  const rows = [['分數', String(r.score)], ['飛行時間', fmtTime(r.time)], ['剩餘燃料', r.fuel.toFixed(0) + ' %'], ['機體耐久', r.hull + ' / ' + (m ? m.hullMax : 3)]];
+  rows.forEach((rw, i) => { const y = 218 + i * 34; ctx.strokeStyle = 'rgba(255,255,255,.1)'; ctx.beginPath(); ctx.moveTo(76, y + 10); ctx.lineTo(412, y + 10); ctx.stroke(); txt(rw[0], 76, y, { size: 15, color: COL.dim, weight: 600 }); txt(rw[1], 412, y, { size: 20, align: 'right', font: F_NUM, weight: 700, color: i === 0 ? COL.accent : COL.ink }); });
+  if (tl > 2) txt('按下「微動開關 2（開火）」重新開始', 244, 362, { size: 14, color: COL.warn, align: 'center', weight: 800, alpha: .4 + .6 * (.5 + .5 * Math.sin(t * 4)) });
+  ctx.restore();
+}
+function splash(msg, sub) {
+  ctx.fillStyle = '#04060b'; ctx.fillRect(0, 0, W, H); drawSky(0, 0, performance.now() / 1000);
+  txt('星際迫降', W / 2, 330, { size: 64, align: 'center', weight: 800 });
+  txt('LUNAR LANDER · 顯示端', W / 2, 366, { size: 14, color: COL.accent, align: 'center', weight: 700, font: F_NUM });
+  txt(msg, W / 2, 430, { size: 20, align: 'center', weight: 600 });
+  if (sub) txt(sub, W / 2, 462, { size: 14, color: COL.dim, align: 'center' });
+}
+
+/* ---------------- 主迴圈 ---------------- */
+let last = performance.now();
+function frame(now) {
+  requestAnimationFrame(frame);
+  const dt = Math.min(.05, (now - last) / 1000); last = now; fxT += dt;
+  tickReplay(now);
+  ctx.setTransform(kPix, 0, 0, kPix, 0, 0);
+  const r = interp(now), m = net.map;
+  if (!r || !m) {
+    if (!net.src || net.src === '無') splash('請從上方選單「連接序列埠」或「載入回放檔」', '需使用支援 Web Serial 的 Chrome / Edge；序列埠鮑率 460800 8N1');
+    else splash(!m ? '等待地圖資料…' : '等待遊戲資料…', net.src);
+    statusLine(now); return;
+  }
+  if (r.phase !== lastPhase) {
+    if (r.phase === 3 && lastPhase !== 3) explode(r, m);
+    if (r.phase === 2 && lastPhase !== 2) { resetFx(); spawnLandDust(); }
+    if (r.phase === 1 && lastPhase !== 1) { resetFx(); cam.init = false; }
+    if (r.phase === 0) { resetFx(); cam.init = false; }
+    lastPhase = r.phase; phaseT0 = fxT;
+  }
+  const tl = fxT - phaseT0;
+  if (r.phase === 2) {
+    updateParts(dt); drawSurface(r, fxT, tl); screenLanded(r, m, fxT, tl); statusLine(now); return;
+  }
+  updateCamera(r, m, dt, r.phase === 0 ? 'title' : null);
+  emitEffects(r, m, dt, fxT); updateParts(dt);
+  drawMainScene(r, m, dt, fxT, r.phase);
+  hudMinimap(r, m, fxT);
+  if (r.phase !== 0) { hudTop(r, m, fxT); hudAttitude(r, m, fxT); hudReadouts(r, m, fxT); hudSystem(r, m, fxT); hudLanding(r, m, fxT); hudEmergency(r, m, fxT); fireVignette(r, fxT); banners(r); }
+  statusLine(now);
+  if (r.phase === 0) screenTitle(r, m, fxT);
+  if (r.phase === 3) screenCrash(r, m, fxT, tl);
+}
+requestAnimationFrame(frame);
+
+/* ---------------- URL 參數 / 除錯入口 ---------------- */
+{
+  const q = new URLSearchParams(location.search);
+  if (q.get('speed')) document.getElementById('selSpeed').value = q.get('speed');
+  if (q.get('loop')) document.getElementById('chkLoop').checked = true;
+  if (q.get('replay')) fetchReplay(q.get('replay'));
+}
+window.__lander = { net, parser, decodeState, decodeMap, crc8, get parts() { return parts.length; } };
+</script>
+</body>
+</html>

@@ -1,0 +1,12 @@
+../Core/Src/lander_proto.c:8:9:proto_crc8	4
+../Core/Src/lander_proto.c:19:13:w8	1
+../Core/Src/lander_proto.c:20:13:w16	1
+../Core/Src/lander_proto.c:21:13:w32	1
+../Core/Src/lander_proto.c:23:16:sat16	3
+../Core/Src/lander_proto.c:28:15:sat8	3
+../Core/Src/lander_proto.c:33:16:u8_from_unit	3
+../Core/Src/lander_proto.c:39:15:finish	1
+../Core/Src/lander_proto.c:49:8:proto_pack_state	30
+../Core/Src/lander_proto.c:137:8:proto_pack_map	4
+../Core/Src/lander_proto.c:167:6:proto_rx_init	1
+../Core/Src/lander_proto.c:169:5:proto_rx_feed	18

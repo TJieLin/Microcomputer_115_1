@@ -1,0 +1,7 @@
+../Core/Src/mpu6050.c:19:12:wr	2
+../Core/Src/mpu6050.c:24:12:rd	2
+../Core/Src/mpu6050.c:29:5:mpu6050_init	12
+../Core/Src/mpu6050.c:54:12:read_sample	3
+../Core/Src/mpu6050.c:66:13:accel_angles	1
+../Core/Src/mpu6050.c:72:5:mpu6050_calibrate	5
+../Core/Src/mpu6050.c:95:5:mpu6050_update	6

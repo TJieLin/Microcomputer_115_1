@@ -1,0 +1,5 @@
+../Core/Src/input.c:7:6:input_init	2
+../Core/Src/input.c:18:16:read_sw	2
+../Core/Src/input.c:26:12:debounce	5
+../Core/Src/input.c:35:6:input_poll	9
+../Core/Src/input.c:60:6:input_set_gear_led	1

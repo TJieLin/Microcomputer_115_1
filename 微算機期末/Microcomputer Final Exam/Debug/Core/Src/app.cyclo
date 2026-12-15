@@ -1,0 +1,12 @@
+../Core/Src/app.c:45:6:HAL_TIM_PeriodElapsedCallback	3
+../Core/Src/app.c:53:6:HAL_UART_RxCpltCallback	3
+../Core/Src/app.c:62:13:poll_rx	5
+../Core/Src/app.c:74:9:app_game	1
+../Core/Src/app.c:77:13:update_leds	7
+../Core/Src/app.c:97:12:uart_ready	1
+../Core/Src/app.c:99:13:send	3
+../Core/Src/app.c:105:13:send_state_now	2
+../Core/Src/app.c:113:13:tx_scheduler	7
+../Core/Src/app.c:126:13:do_calibration	2
+../Core/Src/app.c:137:6:app_init	2
+../Core/Src/app.c:153:6:app_loop	18
